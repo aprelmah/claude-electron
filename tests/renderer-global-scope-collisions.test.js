@@ -74,3 +74,40 @@ test('renderer.js usa el módulo del espejo cualificado, sin declararlo', () => 
   assert.match(renderer, /window\.MirrorConnectionStatus\?\./)
   assert.doesNotMatch(renderer, /^const\s*\{[^}]*computeQrRefreshDelay/m)
 })
+
+// La página del móvil tiene el MISMO peligro y nadie lo miraba: ws-server le
+// inyecta un módulo por marcador, cada uno en su propio <script>, y el JS
+// inline va en otro — un ámbito global compartido entre los tres. Al añadir el
+// segundo módulo (2026-08-23) los dos traían `const API` y eso habría matado el
+// espejo entero en el móvil, sin fallar ningún otro test.
+function mirrorPageSources() {
+  const html = fs.readFileSync(path.join(ROOT, 'lan-mirror.html'), 'utf8')
+  const server = fs.readFileSync(path.join(ROOT, 'main', 'ws-server.js'), 'utf8')
+  const out = []
+  for (const [, marker, file] of server.matchAll(/\['(\/\*__[A-Z_]+__\*\/)',\s*'([^']+)'\]/g)) {
+    if (!html.includes(marker)) continue
+    const full = path.join(ROOT, 'main', file)
+    if (fs.existsSync(full)) out.push([`main/${file}`, fs.readFileSync(full, 'utf8')])
+  }
+  for (const [, block] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+    if (block.trim() && !block.includes('__MIRROR')) out.push(['lan-mirror.html (inline)', block])
+  }
+  return out
+}
+
+test('el ws-server inyecta al menos un módulo en la página espejo', () => {
+  const sources = mirrorPageSources()
+  assert.ok(sources.length >= 2, `esperaba módulos + inline, encontré ${sources.length}`)
+})
+
+test('ningún <script> de lan-mirror.html redeclara un nombre de otro', () => {
+  const owners = new Map()
+  const collisions = []
+  for (const [label, source] of mirrorPageSources()) {
+    for (const name of topLevelLexicalNames(source)) {
+      if (owners.has(name)) collisions.push(`${name}: ${owners.get(name)} vs ${label}`)
+      else owners.set(name, label)
+    }
+  }
+  assert.deepEqual(collisions, [], `Redeclaración en la página del móvil:\n  ${collisions.join('\n  ')}`)
+})
