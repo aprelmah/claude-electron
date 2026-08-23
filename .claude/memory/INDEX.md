@@ -51,6 +51,7 @@ Una línea por ficha: qué es y cuándo leerla. Toda ficha nueva se registra aqu
 - `tech/security_audit_2026-06-01.md` — auditoría de seguridad de junio: hallazgos y estado.
 - `tech/tech_auditoria_limpieza_2026_08_15.md` — auditoría senior de agosto: mapa de los módulos nuevos (graph-worker, fs-watch-poll, shell-quote, retitle, extract-runner, bridge-control), decisiones (worker+fallback, coalescing) y lecciones (la dev sobrevive al deploy; guard de parentPort). Leerla antes de tocar el grafo, el poll de fs-watch o el deploy.
 - `bugs/bug_espejo_teclado_movil_duplicado_2026_08_21.md` — el espejo duplicaba lo escrito desde Android: xterm entrega tecla a tecla y un IME COMPONE (ningún atributo lo arregla). El móvil pasa a escribir en una barra y mandar el texto entero. Leerla antes de tocar la entrada del espejo o de montar input móvil hacia un PTY.
+- `bugs/bug_espejo_scroll_pantalla_alternativa_2026_08_23.md` — claude vive en alt-screen (sin scrollback): el deslizamiento del espejo se traduce a rueda SGR. Leer antes de tocar el scroll del espejo o interpretar su HUD.
 - `tech/tech_lan_tunel_espejo_2026_08_15.md` — túnel Quick Tunnel de un clic + modo espejo: los 3 casos de uso del acceso remoto, piezas (lan-tunnel, attachLanMirror, lan-mirror.html), invariantes (facade que desengancha, write RAW invite-gated, URLs efímeras jamás persistidas, PATH de la empaquetada) y los 3 bugs cazados en real. Leerla antes de tocar túnel, espejo o el cliente LAN.
 
 ## Bugs resueltos (leer si reaparece el síntoma)

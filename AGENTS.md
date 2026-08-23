@@ -37,6 +37,8 @@ App Electron de escritorio (Mac Intel, macOS 12) con terminal `node-pty` para lo
 - Binario externo que la app spawnee → ruta absoluta vía `main/cli-resolver.js`: la empaquetada no hereda `/usr/local/bin`.
 - El espejo escribe RAW al PTY del host solo las TECLAS de control; el TEXTO del móvil llega por `mirror:send` y sí se sanea (`bugs/bug_espejo_teclado_movil_duplicado_2026_08_21.md`).
 - Su facade DESENGANCHA en `kill()`, jamás mata el PTY del host; la puerta es la invitación temporal: QR de 1 uso/90 s y renewal no encadenable con techo de 4 h que NO es deslizante.
+- **El scroll del espejo lo decide `term.buffer.active.type`**: normal → scrollback local; **alternativa (claude) → rueda SGR al host** — en alt-screen el scrollback NO existe y deslizarlo es un no-op (`bugs/bug_espejo_scroll_pantalla_alternativa_2026_08_23.md`). El tamaño del PTY lo gobierna `main/mirror-size-governor.js` (rejilla del móvil estilo tmux, gracia 8 s).
+- Tras editar `lan-mirror.html`, **subir `PAGE_VERSION`**: el renewal reconecta pestañas viejas SIN recargar la página. El HUD del móvil (3 toques en la barra) da el diagnóstico.
 
 ### Git por sesión y spawns — `tech/runbook_git_por_sesion.md`
 - Todo spawn de PTY nuevo decide EXPLÍCITAMENTE si pasa por `ensureSessionWorkspace` (aislado en worktree) o queda excluido — y se documenta en esa ficha. `session.cwd` muestra siempre el path real.

@@ -117,3 +117,13 @@ de control contra un programa que no las pidió.
 El toggle **⌨** devuelve el teclado directo (modo anterior): apagado por defecto, avisa al
 encenderlo y se recuerda en el `localStorage` del móvil. Es el primer sitio donde mirar si
 alguien vuelve a reportar duplicados.
+
+## 2026-08-23 — Espejo v10: rejilla tmux, rueda al TUI y conversación del transcript
+
+- **Rejilla `window-size latest` (tmux)**: el móvil fija letra legible (default 14, `parseSavedFontSize`), calcula SU rejilla (`computePhoneGrid`) y la pide con `mirror:fit` (clamp 20×5–400×200 en el servidor, jamás del WS al PTY sin clamp). El PTY se adapta, el TUI refluye, y el xterm del Mac SIGUE la rejilla (`mirror-size` → `getOverrideSize` en `createTermFit`): columna limpia, no TUI en una esquina con restos.
+- **`main/mirror-size-governor.js`** gobierna el tamaño: gracia de 8 s antes del restore (la reconexión del móvil por bloqueo de pantalla la anula → cero redibujados), aviso humano una vez, `dispose()` con el PTY. La versión inline previa salió FATAL en prueba real — de ahí el módulo puro con 9 tests.
+- **Scroll por tipo de buffer** (el bug del día): `normal` → `scrollLines` local; `alternate` (claude) → rueda SGR al host (`buildWheelReports`). Ficha completa: `bugs/bug_espejo_scroll_pantalla_alternativa_2026_08_23.md`.
+- **Snapshot en dos capas**: conversación del transcript JSONL (`main/mirror-transcript-history.js` — últimos 60 turnos, sidechains/meta fuera, ANSI del contenido desarmado, cola parcial del fichero) + pantalla serializada del xterm del Mac (`@xterm/addon-serialize`, pedida por `mirror-serialize-request/reply` con timeout 700 ms; scrollback 0 si hay historial para no duplicar; fallback al ring de siempre).
+- **Página del móvil**: swipe con resto fraccional e inercia (`stepSwipe`/`decayVelocity`), pinza y A±/⤢ = letra (rejilla renegociada), reintento PERPETUO (escalera + 25 s para siempre, botón «Reintentar ahora»; el acceso dura horas y rendirse a los 45 s obligaba a volver al Mac), caducidad del acceso a la vista, fila 🎤📷📎 oculta con el teclado abierto.
+- **HUD de diagnóstico** (3 toques en la barra): V/letra/rejilla/toques/scroll/rueda/buf/vp/base/alt. **Sello `PAGE_VERSION`** en la barra: el renewal reconecta pestañas viejas SIN recargar — subir el sello en cada edición de la página.
+- **🌐 con memoria** (`main/mirror-globe-state.js`): azul = acceso abierto o espejo dentro; rojo = se PERDIÓ un espejo o el túnel (decisión de Luismi: rojo solo al perderse). `lanMirrorSeen` se limpia al generar QR nuevo.
