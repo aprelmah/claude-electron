@@ -250,8 +250,16 @@ const term = new Terminal({
 })
 
 const fitAddon = new FitAddon.FitAddon()
+// Serializa el buffer ENTERO (pantalla + scrollback) como ANSI reproducible.
+// Es el snapshot que ve el espejo del móvil: el ring de bytes crudos del PTY
+// reproducía los repintados del TUI sin generar scrollback y el móvil se
+// quedaba sin historial que deslizar (2026-08-23).
+// Guardado: si el <script> del addon no cargó, un constructor a pelo aquí
+// mataría renderer.js ENTERO (el fallo del picker del 2026-08-21).
+const serializeAddon = window.SerializeAddon ? new SerializeAddon.SerializeAddon() : null
 const webLinksAddon = new WebLinksAddon.WebLinksAddon()
 term.loadAddon(fitAddon)
+if (serializeAddon) term.loadAddon(serializeAddon)
 term.loadAddon(webLinksAddon)
 term.open(termEl)
 
@@ -323,7 +331,7 @@ const DEFAULT_TERM_ROWS = 35
 
 // Fit/resize por instancia de terminal. observeEl: contenedor cuyo tamaño
 // dispara refits. sendResize(cols, rows): sincroniza el PTY correspondiente.
-function createTermFit({ term, fitAddon, observeEl, sendResize }) {
+function createTermFit({ term, fitAddon, observeEl, sendResize, getOverrideSize }) {
   const pendingTimers = []
   let debounceId = null
   let observer = null
@@ -336,6 +344,17 @@ function createTermFit({ term, fitAddon, observeEl, sendResize }) {
   }
 
   function getSafeSize({ forceFit = true } = {}) {
+    // Espejo mandando (política tmux `latest`): el xterm del Mac SIGUE la
+    // rejilla del PTY en vez de encajarse a la ventana. Sin esto, el TUI
+    // pintaba en una esquina del terminal grande y el resto quedaba lleno de
+    // restos — el FATAL del 2026-08-23. Columna estrecha y LIMPIA.
+    const override = typeof getOverrideSize === 'function' ? getOverrideSize() : null
+    if (override) {
+      if (term.cols !== override.cols || term.rows !== override.rows) {
+        try { term.resize(override.cols, override.rows) } catch {}
+      }
+      return { cols: override.cols, rows: override.rows }
+    }
     if (forceFit) {
       try { fitAddon.fit() } catch {}
     }
@@ -392,12 +411,38 @@ function createTermFit({ term, fitAddon, observeEl, sendResize }) {
   return { fitAndSync, fitDebounced, scheduleRefit, dispose, getSafeSize }
 }
 
+// Rejilla impuesta por el espejo (null = mando yo). La escribe onMirrorSize.
+let mirrorViewSize = null
+
 const mainTermFit = createTermFit({
   term,
   fitAddon,
   observeEl: termEl, // antes se observaba termWrap; observar #terminal reacciona también al split
-  sendResize: (cols, rows) => window.api.resizePty(cols, rows)
+  sendResize: (cols, rows) => window.api.resizePty(cols, rows),
+  getOverrideSize: () => mirrorViewSize
 })
+
+if (typeof window.api.onMirrorSerializeRequest === 'function') {
+  window.api.onMirrorSerializeRequest((req) => {
+    let data = ''
+    // El main dice cuánto scrollback: 0 cuando la conversación viaja aparte
+    // desde el transcript (el serializado duplicaría los últimos turnos).
+    const lines = Number.isFinite(Number(req?.scrollback)) ? Math.max(0, Math.floor(Number(req.scrollback))) : 3000
+    try { data = serializeAddon ? serializeAddon.serialize({ scrollback: lines }) : '' } catch {}
+    window.api.replyMirrorSerialize(req?.id, data)
+  })
+}
+
+if (typeof window.api.onMirrorSize === 'function') {
+  window.api.onMirrorSize((info) => {
+    mirrorViewSize = info?.active && info.cols && info.rows
+      ? { cols: Math.floor(info.cols), rows: Math.floor(info.rows) }
+      : null
+    // Aplica ya (o restaura con FitAddon): la escalera de refits absorbe el
+    // layout a medio pintar igual que en un resize normal de ventana.
+    mainTermFit.scheduleRefit({ forceFit: true })
+  })
+}
 
 // Wrappers de compatibilidad: el resto del archivo llama a estos nombres.
 function getSafeTerminalSize(options = {}) { return mainTermFit.getSafeSize(options) }
@@ -2370,13 +2415,34 @@ function renderLanPublicUrlWarning(message) {
   el.style.display = text ? '' : 'none'
 }
 
+// El 🌐 se pintaba azul con que el TÚNEL estuviera levantado: decía "hay
+// acceso", no "hay alguien", y seguía azul con el móvil ya desconectado. La app
+// refresca las sesiones LAN cada 5 s y las de espejo llegan marcadas; lo que
+// significan lo decide main/mirror-globe-state.js, fuera del renderer, porque
+// la suite corre sin Electron. Se usa SIEMPRE cualificado: un destructuring
+// aquí redeclara un nombre del ámbito global compartido por los <script>
+// sueltos y eso mata renderer.js entero (2026-08-21).
+let lanMirrorSeen = false
+
+function renderGlobeButton(snapshot) {
+  if (!btnShareInternet || !window.MirrorGlobeState) return
+  const info = window.MirrorGlobeState.computeGlobeState({
+    tunnelState: snapshot?.tunnel?.state,
+    tunnelError: snapshot?.tunnel?.error,
+    lanRunning: Boolean(snapshot?.running),
+    mirrorCount: window.MirrorGlobeState.countMirrorSessions(snapshot?.sessions),
+    hadMirror: lanMirrorSeen
+  })
+  lanMirrorSeen = info.hadMirror
+  const live = info.kind === 'live' || info.kind === 'open'
+  btnShareInternet.classList.toggle('active', live)
+  btnShareInternet.classList.toggle('lost', info.kind === 'lost')
+  btnShareInternet.setAttribute('aria-pressed', live ? 'true' : 'false')
+  btnShareInternet.title = info.title
+}
+
 function renderLanTunnelStatus(tunnel) {
   const state = tunnel?.state || 'stopped'
-  if (btnShareInternet) {
-    const on = state === 'running'
-    btnShareInternet.classList.toggle('active', on)
-    btnShareInternet.setAttribute('aria-pressed', on ? 'true' : 'false')
-  }
   // Si el túnel se cae con la banda del enlace abierta, que no quede un enlace muerto a la vista.
   if (state === 'error' && shareInternetBar && !shareInternetBar.hidden && shareInternetUrl && !shareInternetUrl.hidden) {
     showShareInternetBar({ text: `El túnel se cayó: ${tunnel?.error || 'error'}` })
@@ -2423,6 +2489,7 @@ function renderLanStatus(snapshot, errorText = '') {
   syncLanPublicInput(cfgLanPublicWs, snapshot?.publicWsUrl)
   renderLanPublicUrlWarning(snapshot?.publicUrlWarning)
   renderLanTunnelStatus(snapshot?.tunnel)
+  renderGlobeButton(snapshot)
   renderRemoteSessionsToggle()
   renderRemoteSessions(snapshot?.sessions || [])
   renderProfileReminder()
@@ -3150,6 +3217,7 @@ async function shareSessionViaInternet(mode, { silent = false } = {}) {
       }
       renderLanStatus(res, '')
     }
+    lanMirrorSeen = false
     const invite = await window.api.wsServerCreateSessionInvite?.({ mode: isMirror ? 'mirror' : 'session' })
     if (!invite?.ok || !invite.clientUrl) {
       showShareInternetBar({ text: invite?.error || 'No se pudo generar la invitación.', canCut: true })

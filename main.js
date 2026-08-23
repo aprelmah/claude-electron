@@ -883,6 +883,38 @@ function getLanServerStatus() {
 const LAN_MIRROR_BUFFER_MAX = 262144
 const lanMirrorTargets = new Map()
 
+// Peticiones de snapshot serializado al renderer (id → resolve). El buffer
+// real con scrollback vive en el xterm del Mac, no aquí: el ring de bytes
+// crudos del PTY reproducía repintados sin generar historial en el móvil.
+const mirrorSerializePending = new Map()
+ipcMain.on('mirror-serialize-reply', (_event, { id, data } = {}) => {
+  const resolve = mirrorSerializePending.get(String(id || ''))
+  if (!resolve) return
+  mirrorSerializePending.delete(String(id || ''))
+  resolve(typeof data === 'string' ? data : '')
+})
+
+function requestMirrorSerializedSnapshot(wcId, { timeoutMs = 700, scrollbackLines = 3000 } = {}) {
+  return new Promise((resolve) => {
+    const live = sessions.get(wcId)
+    if (!live?.win || live.win.isDestroyed()) return resolve('')
+    const id = require('crypto').randomUUID()
+    const timer = setTimeout(() => {
+      mirrorSerializePending.delete(id)
+      resolve('')
+    }, timeoutMs)
+    mirrorSerializePending.set(id, (data) => {
+      clearTimeout(timer)
+      resolve(data)
+    })
+    try { live.win.webContents.send('mirror-serialize-request', { id, scrollback: scrollbackLines }) } catch {
+      clearTimeout(timer)
+      mirrorSerializePending.delete(id)
+      resolve('')
+    }
+  })
+}
+
 // attachLocalMirror para el ws-server: engancha un espejo al PTY VIVO del
 // terminal. El write va RAW a s.pty (es un terminal remoto del propio Luismi,
 // no un canal de texto: sanitizeChannelText rompería las teclas de control);
@@ -896,12 +928,83 @@ function attachLanMirror(mirrorId, handlers = {}) {
   const watchId = require('crypto').randomUUID()
   s.mirrorWatchers.set(watchId, {
     onData: typeof handlers.onData === 'function' ? handlers.onData : () => {},
-    onExit: typeof handlers.onExit === 'function' ? handlers.onExit : () => {}
+    onExit: typeof handlers.onExit === 'function' ? handlers.onExit : () => {},
+    onResize: typeof handlers.onResize === 'function' ? handlers.onResize : () => {}
   })
+  // Política tmux `window-size latest`: mientras haya un espejo, SU rejilla
+  // manda. Toda la decisión (gracia anti-flapping, avisos, restore) vive en el
+  // gobernador TESTEADO — la primera versión inline salió fatal en prueba real.
+  if (!s.mirrorGovernor) {
+    const { createMirrorSizeGovernor } = require('./main/mirror-size-governor')
+    s.mirrorGovernor = createMirrorSizeGovernor({
+      resize: (cols, rows) => { try { sessions.get(wcId)?.pty?.resize(cols, rows) } catch {} },
+      // La VISTA del Mac sigue la rejilla: sin esto el TUI pintaba en una
+      // esquina del xterm grande con el resto lleno de restos (el FATAL).
+      notifyView: (info) => {
+        const live = sessions.get(wcId)
+        if (live?.win && !live.win.isDestroyed()) {
+          try { live.win.webContents.send('mirror-size', info) } catch {}
+        }
+      },
+      notifyHost: (message) => {
+        const live = sessions.get(wcId)
+        if (live?.win && !live.win.isDestroyed()) {
+          try { live.win.webContents.send('pty-notice', message) } catch {}
+        }
+      },
+      getHostSize: () => {
+        const live = sessions.get(wcId)
+        return { cols: live?.cols, rows: live?.rows }
+      }
+    })
+  }
+  s.mirrorGovernor.attach()
   return {
     write: (data) => { try { sessions.get(wcId)?.pty?.write(String(data)) } catch {} },
-    detach: () => { try { sessions.get(wcId)?.mirrorWatchers?.delete(watchId) } catch {} },
+    requestResize: (cols, rows) => {
+      const live = sessions.get(wcId)
+      if (!live?.pty || !live.mirrorGovernor) return
+      if (!live.mirrorGovernor.request(cols, rows)) return
+      // Confirmación a los espejos: así sabe el xterm del móvil su rejilla real.
+      const size = live.mirrorGovernor.currentSize()
+      if (size && live.mirrorWatchers?.size) {
+        for (const watcher of live.mirrorWatchers.values()) {
+          try { watcher.onResize?.(size) } catch {}
+        }
+      }
+    },
+    detach: () => {
+      const live = sessions.get(wcId)
+      try { live?.mirrorWatchers?.delete(watchId) } catch {}
+      live?.mirrorGovernor?.detach(live.mirrorWatchers?.size || 0)
+    },
     snapshot: Array.isArray(s.mirrorChunks) ? s.mirrorChunks.join('') : '',
+    // El snapshot BUENO, en dos capas: la CONVERSACIÓN desde el transcript
+    // JSONL (fuente de verdad — sobrevive a reinicios de la app, que dejan el
+    // terminal vacío) como scrollback deslizable, y debajo la pantalla actual
+    // serializada del xterm del Mac. Si nada de eso sale, el ws-server cae al
+    // ring de siempre.
+    requestSnapshot: async () => {
+      let history = ''
+      try {
+        const live = sessions.get(wcId)
+        if (live && live.activeCli !== 'codex' && live.claudeSessionId) {
+          const mth = require('./main/mirror-transcript-history')
+          const transcript = findRelayTranscript({
+            sessionId: live.claudeSessionId,
+            cwds: relayCwdCandidates(live)
+          })
+          if (transcript?.filePath) {
+            history = mth.formatTranscriptHistory(mth.readTranscriptTail(transcript.filePath))
+          }
+        }
+      } catch {}
+      // Con conversación delante, la pantalla basta (scrollback 0): el
+      // scrollback serializado duplicaría los últimos turnos.
+      const serialized = await requestMirrorSerializedSnapshot(wcId, { scrollbackLines: history ? 0 : 3000 })
+      if (!history) return serialized
+      return history + (serialized || '')
+    },
     cols: s.pty.cols || 80,
     rows: s.pty.rows || 30,
     cli: s.activeCli === 'codex' ? 'codex' : 'claude',
@@ -2199,6 +2302,8 @@ function startPty(session, cols, rows, cwd, args = []) {
         }
         s.mirrorWatchers.clear()
       }
+      try { s.mirrorGovernor?.dispose() } catch {}
+      s.mirrorGovernor = null
       s.mirrorChunks = null
       s.mirrorChunksBytes = 0
       try { subchatManager.close(s.wcId, 'parent-pty-closed') } catch {}
@@ -4168,7 +4273,18 @@ ipcMain.on('pty-resize', (event, { cols, rows }) => {
     s.cols = cols
     s.rows = rows
   }
+  // Mientras un espejo mande el tamaño (política `latest`), el resize del Mac
+  // solo REGISTRA su deseo (s.cols/s.rows, que el restore leerá): se aplica
+  // cuando el espejo se suelte. Sin este guard, mover la ventana del Mac
+  // pisaba la rejilla del móvil a mitad de uso.
+  if (s.mirrorGovernor?.isActive()) return
   try { s.pty?.resize(cols, rows) } catch {}
+  // El espejo sigue la rejilla real del PTY y solo la recibía al conectar.
+  if (cols && rows && s.mirrorWatchers?.size) {
+    for (const watcher of s.mirrorWatchers.values()) {
+      try { watcher.onResize?.({ cols, rows }) } catch {}
+    }
+  }
 })
 
 // ── Recent cwds + last context (flujo arranque cwd-first) ──

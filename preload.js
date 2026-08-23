@@ -15,6 +15,9 @@ contextBridge.exposeInMainWorld('api', {
   onPtyError: (cb) => ipcRenderer.on('pty-error', (_, message) => cb(message)),
   onPtyBusy: (cb) => ipcRenderer.on('pty-busy', (_, message) => cb(message)),
   onPtyNotice: (cb) => ipcRenderer.on('pty-notice', (_, message) => cb(message)),
+  onMirrorSize: (cb) => ipcRenderer.on('mirror-size', (_, info) => cb(info)),
+  onMirrorSerializeRequest: (cb) => ipcRenderer.on('mirror-serialize-request', (_, req) => cb(req)),
+  replyMirrorSerialize: (id, data) => ipcRenderer.send('mirror-serialize-reply', { id, data }),
 
   transcribeAudio: (arrayBuffer) => ipcRenderer.invoke('transcribe-audio', arrayBuffer),
   pickImage: () => ipcRenderer.invoke('pick-image'),

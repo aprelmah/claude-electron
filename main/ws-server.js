@@ -11,6 +11,7 @@ const { shellQuote } = require('./shell-quote')
 const { sanitizeChannelText } = require('./untrusted-input')
 const { resolveFsWatchPollAction } = require('./fs-watch-poll')
 const { planMirrorWrites, detectBracketedPaste, applyMirrorWrites } = require('./mirror-input-send')
+const { clampGrid } = require('./mirror-view-fit')
 
 const DEFAULT_LAN_WS_PORT = 9999
 const MIN_LAN_PORT = 1024
@@ -152,21 +153,28 @@ function isPrivateIPv4(ip) {
 // en el HTML al servirlo, sustituyendo el marcador. Un único sitio con la
 // lógica, cero rutas nuevas. Si el fichero faltara, la página sigue sirviéndose
 // con su fallback: perder el detalle del error no vale una pantalla en blanco.
-const MIRROR_STATUS_MARKER = '/*__MIRROR_STATUS_MODULE__*/'
-let mirrorStatusSourceCache = null
+const MIRROR_INJECTED_MODULES = [
+  ['/*__MIRROR_STATUS_MODULE__*/', 'mirror-connection-status.js'],
+  ['/*__MIRROR_VIEW_MODULE__*/', 'mirror-view-fit.js']
+]
+const mirrorModuleSourceCache = new Map()
 
 function injectMirrorStatusModule(html) {
-  const text = String(html || '')
-  if (!text.includes(MIRROR_STATUS_MARKER)) return text
-  if (mirrorStatusSourceCache == null) {
-    try {
-      mirrorStatusSourceCache = fs.readFileSync(path.join(__dirname, 'mirror-connection-status.js'), 'utf8')
-    } catch {
-      mirrorStatusSourceCache = ''
+  let text = String(html || '')
+  for (const [marker, file] of MIRROR_INJECTED_MODULES) {
+    if (!text.includes(marker)) continue
+    if (!mirrorModuleSourceCache.has(file)) {
+      try {
+        mirrorModuleSourceCache.set(file, fs.readFileSync(path.join(__dirname, file), 'utf8'))
+      } catch {
+        mirrorModuleSourceCache.set(file, '')
+      }
     }
+    const source = mirrorModuleSourceCache.get(file)
+    if (!source) continue
+    text = text.replace(marker, () => source)
   }
-  if (!mirrorStatusSourceCache) return text
-  return text.replace(MIRROR_STATUS_MARKER, () => mirrorStatusSourceCache)
+  return text
 }
 
 function pickLanIPv4() {
@@ -3139,6 +3147,18 @@ function createLanWsServer(options = {}) {
       return
     }
 
+    // El móvil pide que el PTY del host adopte SU rejilla (política tmux
+    // `latest`). Nada del WS toca el PTY sin pasar por clampGrid.
+    if (msgType === 'mirror:fit') {
+      touchSessionLock(session, Date.now())
+      if (!session.permissions[PERMISSION_KEYS.PTY_EXECUTE]) return
+      if (!session.ptyProcess?._mirror || !session.ptyProcess?._alive) return
+      const grid = clampGrid({ cols: payload.cols, rows: payload.rows })
+      if (!grid) return
+      session.ptyProcess.requestResize?.(grid.cols, grid.rows)
+      return
+    }
+
     // Foto/archivo desde la página espejo: se guarda en un cajón temporal y la
     // RUTA se escribe en el prompt (sin enter — el usuario añade texto y envía),
     // igual que el botón Adjuntar del escritorio. Solo sesiones espejo.
@@ -3275,12 +3295,26 @@ function createLanWsServer(options = {}) {
         safeSend(session.ws, { type: 'status', state: 'pty-exit', sessionId: session.id, exitCode, signal })
         if (sessions.get(session.id)?.ptyProcess === facade) sessions.get(session.id).ptyProcess = null
         facade._alive = false
+      },
+      // La rejilla del móvil sigue a la del Mac: sin esto, cambiar la ventana
+      // del host dejaba al espejo pintando con el tamaño de cuando conectó.
+      onResize: ({ cols, rows } = {}) => {
+        if (!facade._alive || !cols || !rows) return
+        safeSend(session.ws, {
+          type: 'mirror:resize',
+          sessionId: session.id,
+          mirror: { cols: Math.floor(cols), rows: Math.floor(rows) }
+        })
       }
     })
     if (!target) {
       return failMirror('La sesión del terminal ya no está abierta en la app.', 'MIRROR_TARGET_GONE')
     }
     facade.write = (data) => { try { target.write(String(data)) } catch {} }
+    // tmux `window-size latest`: el móvil pide SU rejilla y el PTY del host se
+    // adapta; el TUI refluye a ese ancho. La confirmación vuelve sola por el
+    // onResize de arriba (mirror:resize), no hay respuesta propia.
+    facade.requestResize = (cols, rows) => { try { target.requestResize?.(cols, rows) } catch {} }
     facade.kill = () => {
       facade._alive = false
       try { target.detach() } catch {}
@@ -3307,10 +3341,24 @@ function createLanWsServer(options = {}) {
       // que estás viendo — exactamente la bifurcación que el espejo evita.
       capabilities: { ...buildSessionCapabilities(session), chat: { ask: false } }
     })
-    const snapshot = String(target.snapshot || '')
-    if (snapshot) {
+    // Snapshot: mejor el buffer SERIALIZADO del xterm del Mac (pantalla +
+    // scrollback de verdad, deslizable en el móvil) que el ring de bytes
+    // crudos, que reproducía repintados del TUI sin generar historial. El
+    // serializado llega async del renderer; si no contesta, cae al ring.
+    const sendSnapshot = (data) => {
+      const snapshot = String(data || '')
+      if (!snapshot) return
+      if (sessions.get(session.id) !== session) return
       session.mirrorPasteMode = detectBracketedPaste(session.mirrorPasteMode, snapshot)
       safeSend(session.ws, { type: 'output', data: snapshot, sessionId: session.id })
+    }
+    if (typeof target.requestSnapshot === 'function') {
+      Promise.resolve()
+        .then(() => target.requestSnapshot())
+        .then((data) => { sendSnapshot(String(data || '') || target.snapshot) })
+        .catch(() => { sendSnapshot(target.snapshot) })
+    } else {
+      sendSnapshot(target.snapshot)
     }
     // El QR espejo es 1 uso / 90 s: la reconexión del móvil vive de este
     // renewal, que viaja SOLO por el WS ya abierto. Un renewal no genera otro:

@@ -14,9 +14,17 @@
     #status .dot { width: 8px; height: 8px; border-radius: 50%; background: #666; flex: 0 0 auto; }
     #status.online .dot { background: #3fb950; }
     #status.error .dot { background: var(--rec); }
-    #status span.txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #term-scroll { flex: 1 1 auto; overflow: auto; -webkit-overflow-scrolling: touch; background: var(--bg); }
-    #term { padding: 4px 2px 4px 6px; }
+    #status span.txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; }
+    #status span.left { flex: 0 0 auto; color: var(--dim); font-variant-numeric: tabular-nums; }
+    #status span.left.urgent { color: var(--rec); }
+    #status span.left[hidden] { display: none; }
+    #dbg { flex: 0 0 auto; padding: 2px 10px; background: #1a1408; color: #d5b45a; font: 10px ui-monospace, monospace; white-space: nowrap; overflow-x: auto; }
+    #dbg[hidden] { display: none; }
+    #term-scroll { flex: 1 1 auto; overflow: auto; -webkit-overflow-scrolling: touch; background: var(--bg); touch-action: none; }
+    /* Ampliado, el dedo MUEVE la vista: xterm no puede quedarse el gesto para
+       su historial o no habría forma de llegar al borde derecho. En modo
+       ajuste cabe todo y xterm vuelve a mandar (deslizar = historial). */
+    #term { padding: 4px 2px 4px 6px; width: max-content; }
     #keys { flex: 0 0 auto; display: flex; gap: 4px; padding: 4px 6px; background: var(--bar); border-top: 1px solid var(--border); overflow-x: auto; }
     #keys button { flex: 0 0 auto; min-width: 40px; padding: 7px 10px; background: #1e2430; border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 13px; font-family: ui-monospace, monospace; }
     #keys button:active { background: var(--accent); }
@@ -36,14 +44,23 @@
     @keyframes pulse { 50% { opacity: 0.55; } }
     #overlay { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(13,15,20,0.92); z-index: 10; padding: 24px; text-align: center; font-size: 15px; line-height: 1.5; }
     #overlay.visible { display: flex; }
+    #overlay-actions { display: flex; gap: 8px; justify-content: center; margin-top: 16px; }
+    #overlay-actions button { padding: 10px 16px; background: #1e2430; border: 1px solid var(--border); border-radius: 10px; color: var(--text); font-size: 15px; }
+    #overlay-actions button#btn-retry { background: var(--accent); border-color: var(--accent); }
     input[type="file"] { display: none; }
   </style>
 </head>
 <body>
   <div id="app">
-    <div id="status"><div class="dot"></div><span class="txt" id="status-text">Conectando con tu terminal…</span></div>
+    <div id="status"><div class="dot"></div><span class="txt" id="status-text">Conectando con tu terminal…</span><span class="left" id="status-left" hidden></span></div>
     <div id="term-scroll"><div id="term"></div></div>
+    <div id="dbg" hidden></div>
     <div id="keys">
+      <button id="btn-page-up" title="Subir por la conversación">⇞</button>
+      <button id="btn-page-down" title="Bajar por la conversación">⇟</button>
+      <button id="btn-fit" title="Encajar la pantalla del Mac">⤢</button>
+      <button id="btn-zoom-out" title="Letra más pequeña">A−</button>
+      <button id="btn-zoom-in" title="Letra más grande">A+</button>
       <button data-seq="&#x1b;">Esc</button>
       <button data-seq="&#x9;">Tab</button>
       <button data-seq="&#x1b;[Z">⇧Tab</button>
@@ -66,15 +83,28 @@
       <button id="btn-file" title="Archivo">📎</button>
     </div>
   </div>
-  <div id="overlay"><div id="overlay-text"></div></div>
+  <div id="overlay">
+    <div>
+      <div id="overlay-text"></div>
+      <div id="overlay-actions">
+        <button id="btn-retry" type="button">Reintentar ahora</button>
+        <button id="btn-dismiss" type="button">Seguir viendo</button>
+      </div>
+    </div>
+  </div>
   <input id="input-photo" type="file" accept="image/*" capture="environment" />
   <input id="input-file" type="file" accept="*/*" />
   <script src="vendor/xterm/lib/xterm.js"></script>
   <!-- El servidor sustituye este marcador por main/mirror-connection-status.js
        al servir la página: misma lógica que usa la app, testeada en la suite. -->
   <script>/*__MIRROR_STATUS_MODULE__*/</script>
+  <script>/*__MIRROR_VIEW_MODULE__*/</script>
   <script>
     'use strict'
+    // Sello visible en la barra: una pestaña vieja reconectada por el renewal
+    // NO se recarga sola y ejecuta código antiguo — sin el sello es imposible
+    // saber desde el móvil qué build está corriendo (día entero perdido así).
+    const PAGE_VERSION = 'v10'
     const $ = (id) => document.getElementById(id)
     const statusEl = $('status')
     const statusText = $('status-text')
@@ -85,9 +115,17 @@
       statusEl.className = kind
       statusText.textContent = text
     }
-    function showOverlay(text) {
+    // El overlay tapaba la pantalla sin ninguna salida: un corte de red te
+    // dejaba encerrado aunque el acceso siguiera vivo. Ahora se reintenta a
+    // mano y se puede apartar para seguir leyendo lo último que llegó.
+    function showOverlay(text, { retry = true } = {}) {
       overlayText.textContent = text
+      const btnRetry = $('btn-retry')
+      if (btnRetry) btnRetry.hidden = !retry
       overlay.classList.add('visible')
+    }
+    function hideOverlay() {
+      overlay.classList.remove('visible')
     }
 
     // disableStdin NO es un detalle: xterm entrega al PTY cada evento del
@@ -109,22 +147,270 @@
     })
     term.open($('term'))
 
-    // El tamaño lo manda el HOST: encoge la letra para que quepa el ancho del
-    // Mac; si ni con letra mínima cabe, se desplaza en horizontal.
+    // ── Rejilla propia (política tmux `window-size latest`) ─────────────────
+    // Dos pruebas reales tumbaron el enfoque "encoger la letra hasta que quepa
+    // la rejilla del Mac" (ilegible, y los gestos peleándose con xterm). Ahora
+    // es al revés, como tmux con un cliente pequeño: el móvil fija una letra
+    // LEGIBLE, calcula la rejilla que le cabe y se la pide al host con
+    // mirror:fit; el PTY se redimensiona, el TUI refluye a este ancho y el
+    // scroll táctil es el de xterm, sin gestos propios. La aritmética vive en
+    // main/mirror-view-fit.js (testeada); aquí solo se mide el DOM.
+    const V = window.MirrorViewFit
+    const appEl = $('app')
+    const barEl = $('bar')
+    const termScroll = $('term-scroll')
+    // Clave v2: la v1 guardó el 8px del bug del primer arranque en los móviles
+    // que probaron esa build — renombrar la clave los devuelve al 14 legible.
+    const FONT_KEY = 'poweragent-mirror-font-v2'
     let hostCols = 0
-    function fitFontToHost() {
-      if (!hostCols) return
-      const avail = $('term-scroll').clientWidth - 10
-      const size = Math.floor(avail / (hostCols * 0.62))
-      term.options.fontSize = Math.max(8, Math.min(18, size))
+    let hostRows = 0
+    let cellRatios = null
+    let fontSize = (V && V.FONT_DEFAULT) || 14
+    // parseSavedFontSize y no Number(): en el primer arranque getItem da null,
+    // Number(null) es 0 y el clamp lo subía al MÍNIMO (8px) — la letra legible
+    // del diseño no llegó a verse nunca.
+    try {
+      const saved = V && V.parseSavedFontSize(localStorage.getItem(FONT_KEY))
+      if (saved) fontSize = saved
+    } catch {}
+    term.options.fontSize = fontSize
+
+    // Los ratios de celda se MIDEN del terminal ya pintado: dependen de la
+    // fuente que acabe usando el móvil, y suponer un 0.62 descuadraba la rejilla.
+    function measureRatios() {
+      if (!V || !hostCols || !hostRows) return
+      const rect = term.element && term.element.getBoundingClientRect()
+      if (!rect) return
+      const ratios = V.computeCellRatios({ width: rect.width, height: rect.height, cols: hostCols, rows: hostRows, fontSize })
+      if (ratios) cellRatios = ratios
     }
-    window.addEventListener('resize', fitFontToHost)
-    // Teclado del móvil: que el terminal viva en el alto visible real.
+
+    // La petición va con calma (debounce): abrir el teclado dispara varios
+    // resize seguidos y cada mirror:fit redibuja el TUI en el host.
+    let fitTimer = null
+    function requestFit() {
+      if (fitTimer) clearTimeout(fitTimer)
+      fitTimer = setTimeout(() => {
+        fitTimer = null
+        if (!V) return
+        measureRatios()
+        if (!cellRatios) return
+        const grid = V.computePhoneGrid({
+          availWidth: termScroll.clientWidth - 10,
+          availHeight: termScroll.clientHeight - 8,
+          fontSize,
+          ratios: cellRatios
+        })
+        if (!grid) return
+        if (grid.cols === hostCols && grid.rows === hostRows) return
+        send({ type: 'mirror:fit', cols: grid.cols, rows: grid.rows })
+      }, 300)
+    }
+
+    function applyFont(size) {
+      const next = V ? V.clampFontSize(size) : size
+      if (!next || next === fontSize) return
+      fontSize = next
+      term.options.fontSize = next
+      try { localStorage.setItem(FONT_KEY, String(next)) } catch {}
+      requestFit()
+    }
+
+    // La rejilla REAL del PTY llega del servidor: al conectar y en cada
+    // mirror:resize (incluida la confirmación de nuestro mirror:fit).
+    function applyHostSize(mirror) {
+      const cols = Math.floor(Number(mirror && mirror.cols) || 0)
+      const rows = Math.floor(Number(mirror && mirror.rows) || 0)
+      if (!cols || !rows) return
+      if (cols === hostCols && rows === hostRows) return
+      hostCols = cols
+      hostRows = rows
+      cellRatios = null
+      term.resize(cols, rows)
+      term.scrollToBottom()
+    }
+
+    // Cuánto historial llegó de verdad. El snapshot del Mac es un ring de bytes
+    // recortado por el principio, así que "no puedo subir" tiene dos causas
+    // distintas —el gesto o el buffer— y desde el móvil se veían igual. Este
+    // número las separa: si sale poco más que las filas, no hay historia que
+    // enseñar y el dedo no tiene la culpa.
+    let historyTimer = null
+    function reportHistory() {
+      if (historyTimer) clearTimeout(historyTimer)
+      historyTimer = setTimeout(() => {
+        historyTimer = null
+        const buffer = term.buffer && term.buffer.active
+        if (!buffer) return
+        const lines = Math.max(0, buffer.length - (hostRows || 0))
+        setStatus('online', `Conectado ${PAGE_VERSION} — ${lines} líneas deslizables`)
+      }, 1200)
+    }
+
+    // A− / A+ / ⤢ cambian la LETRA; la rejilla se recalcula y se le pide al
+    // host. Subir la letra da menos columnas y el TUI refluye: nunca hay nada
+    // fuera de pantalla que arrastrar.
+    $('btn-zoom-in').addEventListener('click', () => applyFont(fontSize + 1))
+    $('btn-zoom-out').addEventListener('click', () => applyFont(fontSize - 1))
+    $('btn-fit').addEventListener('click', () => {
+      applyFont((V && V.FONT_DEFAULT) || 14)
+      requestFit()
+      term.scrollToBottom()
+    })
+    const pageStep = () => Math.max(1, (hostRows || 20) - 2)
+    $('btn-page-up').addEventListener('click', () => applyScroll(-pageStep(), 20, 20))
+    $('btn-page-down').addEventListener('click', () => applyScroll(pageStep(), 20, 20))
+
+    // ── HUD de diagnóstico ──
+    // Tres toques en la barra de estado lo encienden/apagan. Existe porque
+    // "no funciona" desde un móvil no se puede depurar a ciegas: aquí se VE si
+    // los eventos táctiles llegan, si scrollLines se llama y si hay historial.
+    const dbgEl = $('dbg')
+    const dbg = { ts: 0, tm: 0, sl: 0, wh: 0, on: false }
+    let dbgTaps = []
+    function renderDbg() {
+      if (!dbg.on) return
+      const b = term.buffer && term.buffer.active
+      dbgEl.textContent =
+        `V:${V ? 'ok' : 'NO'} f:${fontSize} rejilla:${hostCols}×${hostRows}` +
+        ` toques:${dbg.ts}/${dbg.tm} scroll:${dbg.sl} rueda:${dbg.wh}` +
+        ` buf:${b ? b.length : '-'} vp:${b ? b.viewportY : '-'} base:${b ? b.baseY : '-'}` +
+        ` alt:${b && b.type === 'alternate' ? 'SÍ' : 'no'}`
+    }
+    statusEl.addEventListener('click', () => {
+      const now = Date.now()
+      dbgTaps = dbgTaps.filter((t) => now - t < 1200)
+      dbgTaps.push(now)
+      if (dbgTaps.length >= 3) {
+        dbgTaps = []
+        dbg.on = !dbg.on
+        dbgEl.hidden = !dbg.on
+        renderDbg()
+      }
+    })
+
+    // Gestos: pinza = letra; UN dedo = historial. El scroll táctil lo hacemos
+    // NOSOTROS con term.scrollLines(): xterm.js no trae scroll táctil del
+    // scrollback (issues #594/#5377 — en Android el toque muere en el canvas;
+    // la prueba real del 2026-08-23 lo confirmó por tercera vez). La
+    // aritmética (píxeles→líneas con resto, inercia) está testeada en el
+    // módulo; aquí solo se leen los eventos.
+    let pinch = null
+    let swipe = null
+    let flingId = null
+    function stopFling() {
+      if (flingId) { cancelAnimationFrame(flingId); flingId = null }
+    }
+    function cellHeightPx() {
+      if (cellRatios) return fontSize * cellRatios.h
+      const rect = term.element && term.element.getBoundingClientRect()
+      if (rect && hostRows) return rect.height / hostRows
+      return fontSize * 1.4
+    }
+    // El camino del scroll depende del buffer REAL (xterm lo aprende del
+    // stream): claude vive en pantalla ALTERNATIVA, sin scrollback — ahí el
+    // deslizamiento se convierte en RUEDA para el TUI del host (SGR 64/65,
+    // lo mismo que hace el trackpad del Mac) y es claude quien desliza su
+    // transcripción. En buffer normal (codex, shell) se desliza en local.
+    // La rueda viaja por 'input' RAW: es una TECLA de control, no texto.
+    function cellFromPoint(x, y) {
+      const rect = term.element && term.element.getBoundingClientRect()
+      if (!rect || !cellRatios) return { col: 1, row: 1 }
+      const col = Math.min(hostCols || 1, Math.max(1, Math.ceil((x - rect.left) / (fontSize * cellRatios.w))))
+      const row = Math.min(hostRows || 1, Math.max(1, Math.ceil((y - rect.top) / (fontSize * cellRatios.h))))
+      return { col, row }
+    }
+    function applyScroll(lines, x, y) {
+      if (!lines) return
+      const alt = term.buffer && term.buffer.active && term.buffer.active.type === 'alternate'
+      if (!alt) { term.scrollLines(lines); dbg.sl += lines; renderDbg(); return }
+      const cell = cellFromPoint(x, y)
+      const seq = V ? V.buildWheelReports(lines, cell.col, cell.row) : ''
+      if (seq && send({ type: 'input', data: seq })) { dbg.wh += lines; renderDbg() }
+    }
+    function touchDistance(touches) {
+      const dx = touches[0].clientX - touches[1].clientX
+      const dy = touches[0].clientY - touches[1].clientY
+      return Math.sqrt(dx * dx + dy * dy)
+    }
+    // El vuelo tras soltar (inercia): sin él, llegar arriba en una conversación
+    // larga son cuarenta pasadas de dedo. Muere solo o al posar el dedo.
+    function fling(v0, x, y) {
+      let v = v0
+      let carry = 0
+      const frame = () => {
+        v = V ? V.decayVelocity(v) : 0
+        if (!v) { flingId = null; return }
+        const step = V.stepSwipe(carry, v, cellHeightPx())
+        carry = step.carry
+        if (step.lines) applyScroll(step.lines, x, y)
+        flingId = requestAnimationFrame(frame)
+      }
+      flingId = requestAnimationFrame(frame)
+    }
+    termScroll.addEventListener('touchstart', (e) => {
+      dbg.ts += 1
+      renderDbg()
+      stopFling()
+      if (e.touches.length >= 2) {
+        pinch = { base: fontSize, start: touchDistance(e.touches) }
+        swipe = null
+        e.stopPropagation()
+        return
+      }
+      swipe = { y: e.touches[0].clientY, t: e.timeStamp, v: 0, carry: 0 }
+    }, { capture: true, passive: false })
+    termScroll.addEventListener('touchmove', (e) => {
+      if (pinch && e.touches.length >= 2) {
+        const next = V && V.pinchFontSize({ base: pinch.base, startDistance: pinch.start, distance: touchDistance(e.touches) })
+        if (next) applyFont(next)
+        e.preventDefault()
+        e.stopPropagation()
+        return
+      }
+      if (!swipe || !V || e.touches.length !== 1) return
+      const y = e.touches[0].clientY
+      const dy = y - swipe.y
+      swipe.y = y
+      // Velocidad en px/frame (16 ms) medida entre eventos: alimenta la inercia.
+      const dt = Math.max(1, e.timeStamp - swipe.t)
+      swipe.t = e.timeStamp
+      swipe.v = (dy / dt) * 16
+      const step = V.stepSwipe(swipe.carry, dy, cellHeightPx())
+      swipe.carry = step.carry
+      swipe.x = e.touches[0].clientX
+      if (step.lines) applyScroll(step.lines, swipe.x, y)
+      dbg.tm += 1
+      renderDbg()
+      e.preventDefault()
+      e.stopPropagation()
+    }, { capture: true, passive: false })
+    const endTouch = () => {
+      pinch = null
+      if (swipe) {
+        if (Math.abs(swipe.v) > 2) fling(swipe.v, swipe.x || 10, swipe.y)
+        swipe = null
+      }
+    }
+    termScroll.addEventListener('touchend', endTouch, { capture: true })
+    termScroll.addEventListener('touchcancel', endTouch, { capture: true })
+
+    // Teclado del móvil: el terminal vive en el alto visible real y la rejilla
+    // se renegocia — al abrirse el teclado caben menos filas, no letra más chica.
+    function applyViewportHeight() {
+      const vv = window.visualViewport
+      if (!vv) return
+      appEl.style.height = `${vv.height}px`
+      // Con el teclado abierto no cabe todo: la fila de 🎤📷📎 es lo primero
+      // que sobra y son ~60 px de terminal recuperados.
+      barEl.style.display = vv.height < window.innerHeight * 0.8 ? 'none' : ''
+      requestFit()
+    }
     if (window.visualViewport) {
-      window.visualViewport.addEventListener('resize', () => {
-        document.getElementById('app').style.height = `${window.visualViewport.height}px`
-      })
+      window.visualViewport.addEventListener('resize', applyViewportHeight)
     }
+    window.addEventListener('resize', requestFit)
+    window.addEventListener('orientationchange', () => setTimeout(requestFit, 250))
 
     // ── Conexión ──
     const q = new URLSearchParams(location.search)
@@ -148,9 +434,13 @@
 
     let socket = null
     let pingTimer = null
+    let retryTimer = null
     let retryCount = 0
     let closedForGood = false
-    const RETRY_DELAYS = [1000, 2000, 4000, 8000, 15000, 15000]
+    let accessExpiresAt = null
+    // La escalera vive en el módulo testeado; aquí solo se sabe cuántos
+    // escalones tiene para avisar UNA vez al llegar al final.
+    const RETRY_LADDER_LEN = (V && V.RETRY_LADDER_MS && V.RETRY_LADDER_MS.length) || 5
 
     // Diagnóstico: sin esto, tres averías distintas (token quemado, Mac
     // inalcanzable, WebSocket bloqueado) se veían igual — pantalla en blanco.
@@ -213,11 +503,35 @@
       if (pingTimer) { clearInterval(pingTimer); pingTimer = null }
     }
 
+    function scheduleRetry(delay) {
+      if (retryTimer) clearTimeout(retryTimer)
+      retryTimer = setTimeout(() => {
+        retryTimer = null
+        if (!closedForGood) connect()
+      }, delay)
+    }
+
+    function retryNow() {
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null }
+      // El PTY del Mac se cerró: reconectar no lo resucita, solo recargar sirve
+      // para leer el diagnóstico actualizado.
+      if (closedForGood) { location.reload(); return }
+      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+        try { socket.close() } catch {}
+      }
+      retryCount = 0
+      hostReachable = null
+      hideOverlay()
+      setStatus('error', 'Reintentando…')
+      connect()
+    }
+
     function connect() {
       socket = new WebSocket(wsUrl())
       socket.addEventListener('open', () => {
         everOpened = true
-        setStatus('online', 'Conectado — tu terminal, en directo')
+        hideOverlay()
+        setStatus('online', `Conectado ${PAGE_VERSION} — tu terminal, en directo`)
         startPing()
       })
       socket.addEventListener('close', async (event) => {
@@ -233,18 +547,21 @@
         if (!everOpened && hostReachable === null) {
           hostReachable = await probeHost()
         }
-        if (retryCount >= RETRY_DELAYS.length) {
-          reportFailure({ closeCode: event.code, attemptsExhausted: true })
-          return
-        }
-        const delay = RETRY_DELAYS[retryCount]
+        const delay = V ? V.computeRetryDelay(retryCount) : 5000
         retryCount += 1
-        // Si nunca llegó a conectar, el intento no es "se cortó": di a dónde va.
-        const t = wsTarget()
-        setStatus('error', everOpened
-          ? `Se cortó — reconectando (intento ${retryCount})…`
-          : `Sin respuesta de ${t.host || 'el Mac'} — reintentando (${retryCount})…`)
-        setTimeout(() => { if (!closedForGood) connect() }, delay)
+        // NUNCA se abandona: el acceso del espejo dura horas y rendirse a los
+        // 45 s obligaba a volver al Mac con el permiso todavía vivo. Pasada la
+        // escalera se avisa una vez y se sigue llamando cada ~25 s en silencio.
+        if (retryCount === RETRY_LADDER_LEN + 1) {
+          reportFailure({ closeCode: event.code, attemptsExhausted: true })
+        } else {
+          // Si nunca llegó a conectar, el intento no es "se cortó": di a dónde va.
+          const t = wsTarget()
+          setStatus('error', everOpened
+            ? `Se cortó — reconectando (intento ${retryCount})…`
+            : `Sin respuesta de ${t.host || 'el Mac'} — reintentando (${retryCount})…`)
+        }
+        scheduleRetry(delay)
       })
       socket.addEventListener('error', () => setStatus('error', 'Error de conexión'))
       socket.addEventListener('message', (event) => {
@@ -252,9 +569,12 @@
         let msg = null
         try { msg = JSON.parse(String(event.data || '')) } catch { return }
         if (!msg) return
-        if (msg.type === 'output') { term.write(String(msg.data || '')); return }
+        if (msg.type === 'output') { term.write(String(msg.data || '')); reportHistory(); return }
         if (msg.type === 'pong') return
         if (msg.type === 'mirror-renewal') {
+          // El techo del acceso son 4 h desde que se escaneó el QR y NO es
+          // deslizante: si no se dice, el corte definitivo llega sin aviso.
+          if (msg.expiresAt) { accessExpiresAt = msg.expiresAt; renderAccessLeft() }
           if (msg.invite) {
             invite = String(msg.invite)
             try {
@@ -267,20 +587,20 @@
         }
         if (msg.type === 'transcript') { setStatus('online', `🎤 «${String(msg.text || '').slice(0, 60)}»`); return }
         if (msg.type === 'mirror:attach-ok') { setStatus('online', 'Adjunto en el prompt — añade texto y envía'); return }
+        if (msg.type === 'mirror:resize') { applyHostSize(msg.mirror); return }
         if (msg.type !== 'status') return
         const state = String(msg.state || '')
         if (state === 'connected') {
           retryCount = 0
           lastServerError = null
           hostReachable = true
+          hideOverlay()
           // El server reenvía el snapshot entero: limpia antes para no duplicar pantalla.
           term.reset()
-          if (msg.mirror?.cols && msg.mirror?.rows) {
-            hostCols = Math.floor(msg.mirror.cols)
-            term.resize(hostCols, Math.floor(msg.mirror.rows))
-            fitFontToHost()
-          }
-          setStatus('online', 'Conectado — tu terminal, en directo')
+          applyHostSize(msg.mirror)
+          setStatus('online', `Conectado ${PAGE_VERSION} — tu terminal, en directo`)
+          reportHistory()
+          requestFit()
           return
         }
         if (state === 'transcribing') { setStatus('online', 'Transcribiendo audio…'); return }
@@ -288,7 +608,7 @@
           closedForGood = true
           stopPing()
           setStatus('error', 'El terminal se cerró en el Mac')
-          showOverlay('La sesión del terminal se cerró en el Mac.')
+          showOverlay('La sesión del terminal se cerró en el Mac.', { retry: false })
           return
         }
         // El servidor manda su causa exacta ANTES de cerrar: la guardamos para
@@ -299,8 +619,22 @@
         }
       })
     }
+    // Cuánto le queda al acceso, a la vista. Antes solo se descubría cortándose.
+    const statusLeft = $('status-left')
+    function renderAccessLeft() {
+      if (!statusLeft || !V) return
+      const info = V.describeAccessLeft(accessExpiresAt, Date.now())
+      statusLeft.textContent = info.text
+      statusLeft.hidden = !info.text
+      statusLeft.classList.toggle('urgent', info.urgent)
+    }
+    setInterval(renderAccessLeft, 30000)
+
+    $('btn-retry').addEventListener('click', retryNow)
+    $('btn-dismiss').addEventListener('click', hideOverlay)
+
     if (!invite) {
-      showOverlay('Falta la invitación en el enlace. Genera uno nuevo desde la app.')
+      showOverlay('Falta la invitación en el enlace. Genera uno nuevo desde la app.', { retry: false })
     } else {
       connect()
     }

@@ -1107,6 +1107,9 @@ body.layout-split #terminal-wrap { flex: 1; }
   color: var(--text);
 }
 #btn-share-internet.active { color: var(--accent); }
+/* Rojo = se ha perdido algo que existía (espejo desconectado o túnel caído).
+   No hay rojo por "todavía no ha entrado nadie": eso no es una avería. */
+#btn-share-internet.lost { color: var(--error); }
 
 /* Barra de pestañas hermanas Chat/Casos/Fichas — navegación de primer nivel
    dentro de la MISMA columna que el terminal (no una caja lateral aparte). */

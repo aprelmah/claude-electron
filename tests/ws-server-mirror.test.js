@@ -56,6 +56,7 @@ function waitForMessage(ws, predicate, label) {
 function makeMirrorHost() {
   const host = {
     writes: [],
+    resizes: [],
     detached: 0,
     hostKilled: 0,
     handlers: null,
@@ -67,6 +68,10 @@ function makeMirrorHost() {
     host.handlers = handlers
     return {
       write: (data) => host.writes.push(String(data)),
+      requestResize: (cols, rows) => {
+        host.resizes.push({ cols, rows })
+        handlers.onResize?.({ cols, rows })
+      },
       detach: () => { host.detached += 1 },
       // kill NO existe a propósito: si alguien intentara matar el host, peta.
       snapshot: 'PANTALLA-PREVIA>',
@@ -403,6 +408,121 @@ test('la invitación espejo no exige cwd ni sessionId (no hay nada que resumir)'
     assert.equal(created.ok, true)
     assert.throws(() => server.createSessionInvite({ mode: 'mirror', mirrorId: 'x' }), /espejo/i)
   } finally {
+    await server.stop()
+  }
+})
+
+test('mirror:fit — el móvil pide SU rejilla, el clamp protege al PTY y la confirmación vuelve como mirror:resize', async () => {
+  const { html } = makeFixture()
+  const port = PORT_BASE + 190 + Math.floor(Math.random() * 40)
+  const host = makeMirrorHost()
+  const server = createLanWsServer({
+    clientHtmlPath: html,
+    getAuthToken: () => 'bearer-fit',
+    attachLocalMirror: host.attachLocalMirror
+  })
+  let ws = null
+  try {
+    await server.start({ port, clientHtmlPath: html })
+    const created = server.createSessionInvite({ mode: 'mirror', mirrorId: 'mirror-id-valido-123', cli: 'claude' })
+    const inviteToken = new URL(created.clientUrl).searchParams.get('invite')
+    const wsUrl = new URL(`ws://127.0.0.1:${port}/`)
+    wsUrl.searchParams.set('invite', inviteToken)
+    ws = new WebSocket(wsUrl)
+    const connectedPromise = waitForMessage(ws, (m) => m.type === 'status' && m.state === 'connected', 'connected')
+    await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject) })
+    await connectedPromise
+
+    // Rejilla razonable de un móvil: pasa tal cual y el cliente recibe la
+    // confirmación (así es como su xterm sabe redimensionarse).
+    const resized = waitForMessage(ws, (m) => m.type === 'mirror:resize', 'mirror:resize')
+    ws.send(JSON.stringify({ type: 'mirror:fit', cols: 46, rows: 28 }))
+    const confirm = await resized
+    assert.deepEqual(host.resizes, [{ cols: 46, rows: 28 }])
+    assert.deepEqual(confirm.mirror, { cols: 46, rows: 28 })
+
+    // Rejilla absurda (rota o maliciosa): el clamp la deja en los límites —
+    // el PTY del host JAMÁS recibe un tamaño fuera de rango.
+    host.resizes.length = 0
+    ws.send(JSON.stringify({ type: 'mirror:fit', cols: 2, rows: 99999 }))
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.deepEqual(host.resizes, [{ cols: 20, rows: 200 }])
+
+    // Basura no numérica: ni llega.
+    host.resizes.length = 0
+    ws.send(JSON.stringify({ type: 'mirror:fit', cols: 'x', rows: null }))
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.deepEqual(host.resizes, [])
+  } finally {
+    try { ws?.close() } catch {}
+    await server.stop()
+  }
+})
+
+test('el snapshot preferido es el buffer SERIALIZADO del Mac; sin él, cae al ring', async () => {
+  const { html } = makeFixture()
+  const port = PORT_BASE + 240 + Math.floor(Math.random() * 40)
+  const host = makeMirrorHost()
+  // El host sabe serializar: eso (pantalla + scrollback real) es lo que ve el móvil.
+  const original = host.attachLocalMirror
+  host.attachLocalMirror = (id, handlers) => {
+    const target = original(id, handlers)
+    if (target) target.requestSnapshot = async () => 'HISTORIAL-SERIALIZADO\r\nPANTALLA-ACTUAL>'
+    return target
+  }
+  const server = createLanWsServer({
+    clientHtmlPath: html,
+    getAuthToken: () => 'bearer-serialize',
+    attachLocalMirror: host.attachLocalMirror
+  })
+  let ws = null
+  try {
+    await server.start({ port, clientHtmlPath: html })
+    const created = server.createSessionInvite({ mode: 'mirror', mirrorId: 'mirror-id-valido-123', cli: 'claude' })
+    const inviteToken = new URL(created.clientUrl).searchParams.get('invite')
+    const wsUrl = new URL(`ws://127.0.0.1:${port}/`)
+    wsUrl.searchParams.set('invite', inviteToken)
+    ws = new WebSocket(wsUrl)
+    const snapshotPromise = waitForMessage(ws, (m) => m.type === 'output', 'snapshot')
+    await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject) })
+    const snapshot = await snapshotPromise
+    assert.ok(snapshot.data.includes('HISTORIAL-SERIALIZADO'), 'debe llegar el serializado, no el ring')
+    assert.ok(!snapshot.data.includes('PANTALLA-PREVIA>'), 'el ring no debe duplicarse')
+  } finally {
+    try { ws?.close() } catch {}
+    await server.stop()
+  }
+})
+
+test('si la serialización falla o llega vacía, el ring de siempre salva el snapshot', async () => {
+  const { html } = makeFixture()
+  const port = PORT_BASE + 290 + Math.floor(Math.random() * 40)
+  const host = makeMirrorHost()
+  const original = host.attachLocalMirror
+  host.attachLocalMirror = (id, handlers) => {
+    const target = original(id, handlers)
+    if (target) target.requestSnapshot = async () => { throw new Error('renderer mudo') }
+    return target
+  }
+  const server = createLanWsServer({
+    clientHtmlPath: html,
+    getAuthToken: () => 'bearer-serialize-fallback',
+    attachLocalMirror: host.attachLocalMirror
+  })
+  let ws = null
+  try {
+    await server.start({ port, clientHtmlPath: html })
+    const created = server.createSessionInvite({ mode: 'mirror', mirrorId: 'mirror-id-valido-123', cli: 'claude' })
+    const inviteToken = new URL(created.clientUrl).searchParams.get('invite')
+    const wsUrl = new URL(`ws://127.0.0.1:${port}/`)
+    wsUrl.searchParams.set('invite', inviteToken)
+    ws = new WebSocket(wsUrl)
+    const snapshotPromise = waitForMessage(ws, (m) => m.type === 'output', 'snapshot')
+    await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject) })
+    const snapshot = await snapshotPromise
+    assert.equal(snapshot.data, 'PANTALLA-PREVIA>')
+  } finally {
+    try { ws?.close() } catch {}
     await server.stop()
   }
 })
