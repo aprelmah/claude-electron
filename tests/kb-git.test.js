@@ -101,3 +101,18 @@ test('commitKbChanges nunca hace push (sin remoto configurado no revienta)', asy
   assert.equal(result.ok, true)
   assert.equal(result.committed, true)
 })
+
+// Un git colgado (gpgsign pidiendo pinentry, un lock de red…) bloqueaba para
+// siempre la cola por repo de session-git: pty-start de ese proyecto no volvía.
+test('run: un comando colgado se mata al vencer el tope', async () => {
+  const { run } = require('../main/kb-git')
+  const t0 = Date.now()
+  const r = await run(['5'], require('os').tmpdir(), { bin: 'sleep', timeoutMs: 200 })
+  assert.ok(r.error, 'debe devolver error')
+  assert.ok(r.error.killed || r.error.signal, 'el proceso fue matado')
+  assert.ok(Date.now() - t0 < 3000, 'no espera a que acabe el sleep')
+})
+
+test('kb-git: el tope por defecto de git es de 15 s', () => {
+  assert.strictEqual(require('../main/kb-git').GIT_TIMEOUT_MS, 15000)
+})

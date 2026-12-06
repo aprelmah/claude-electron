@@ -9,9 +9,15 @@ const fs = require('fs')
 const path = require('path')
 const { execFile } = require('child_process')
 
-function run(args, cwd) {
+// Tope por comando, como el resto de session-git: un git colgado (gpgsign
+// pidiendo pinentry, un lock en un disco de red…) bloqueaba PARA SIEMPRE la cola
+// por repo de session-git, que llama a ensureKbCommitted antes de crear el
+// worktree — pty-start de ese proyecto no volvía y los finalize se apilaban.
+const GIT_TIMEOUT_MS = 15000
+
+function run(args, cwd, { bin = 'git', timeoutMs = GIT_TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
-    execFile('git', args, { cwd }, (error, stdout, stderr) => {
+    execFile(bin, args, { cwd, timeout: timeoutMs, killSignal: 'SIGKILL' }, (error, stdout, stderr) => {
       resolve({ error, stdout: String(stdout || ''), stderr: String(stderr || '') })
     })
   })
@@ -89,4 +95,4 @@ async function ensureKbCommitted(projectDir, message) {
   }
 }
 
-module.exports = { commitKbChanges, hasPendingKbChanges, ensureKbCommitted }
+module.exports = { commitKbChanges, hasPendingKbChanges, ensureKbCommitted, run, GIT_TIMEOUT_MS }
