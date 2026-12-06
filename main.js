@@ -5,7 +5,7 @@ const path = require('path')
 const os = require('os')
 const fs = require('fs')
 const http = require('http')
-const { atomicWriteJsonSync, atomicWriteFileSync, atomicWriteFileAsync } = require('./main/atomic-writes')
+const { atomicWriteJsonSync, atomicWriteFileSync } = require('./main/atomic-writes')
 const { SAFE_CLI, SAFE_TELEGRAM, SAFE_LAN, pick, pickDropped } = require('./main/app-config-allowlists')
 const { decideLanServerAction } = require('./main/lan-server-action')
 const { createLanTunnelManager } = require('./main/lan-tunnel')
@@ -31,7 +31,7 @@ const {
 const { createTranscriber } = require('./main/whisper-transcribe')
 const { normalizeGraphRootPath } = require('./main/graph-builder')
 const { computeProjectGraphAsync } = require('./main/graph-worker-client')
-const { retitleTranscript } = require('./main/retitle-transcript')
+const { appendCustomTitle } = require('./main/session-custom-title')
 const { decideExtractRunner } = require('./main/extract-runner')
 const {
   stripAnsi,
@@ -84,6 +84,8 @@ const { createVoiceNoteMaker } = require('./main/voice-note')
 const { createVoiceTurnWatcher } = require('./main/voice-turn-watcher')
 const { createVoiceSendTarget, pickForkedSessionId, voiceTurnLockActive } = require('./main/voice-send-target')
 const { ensureWorkspaceOnce } = require('./main/session-workspace-gate')
+const { decidePtyRestartOnSave } = require('./main/config-save-pty')
+const { resolveSessionFileToDelete } = require('./main/session-delete')
 const { createTaskSessionForkWatch } = require('./main/task-session-fork-watch')
 const { createVoiceSession } = require('./main/voice-session')
 const { speakableFromMarkdown, chunkSpeakableFromMarkdown } = require('./main/voice-speakable')
@@ -4455,14 +4457,18 @@ ipcMain.handle('last-context:clear', (event) => {
   } catch {}
 })
 
-ipcMain.handle('pty-restart', (event, { cwd, cols, rows } = {}) => {
+ipcMain.handle('pty-restart', (event, { cwd, cols, rows, resume } = {}) => {
   const s = getSessionByEvent(event)
   if (!s) return null
+  // resume: retomar la conversación de ESTA ventana (id verificado por los
+  // vigías, nunca adivinado). Lo pide guardar Configuración cuando cambia el
+  // modelo o el binario: antes se perdía la conversación por cambiar un ajuste.
+  const resumeId = resume ? semanticSessionId(s, s.activeCli) : ''
   killPty(s)
   return new Promise((resolve, reject) => {
     setTimeout(() => {
       ensureSessionWorkspace(s, cwd).then(() => {
-        startPty(s, cols, rows, cwd, buildClaudeLocalArgs(s.activeCli, null))
+        startPty(s, cols, rows, cwd, buildClaudeLocalArgs(s.activeCli, resumeId || null))
         if (s === sessions.get(primaryWcId)) updatePrimarySnapshot()
         resolve(s.cwd)
       }).catch(reject)
@@ -4858,21 +4864,29 @@ ipcMain.handle('search-session-content', async (event, cwd, query) => {
   return searchSessionContentInFiles({ entries, query: q, maxResults: 40 })
 })
 
-ipcMain.handle('delete-session', async (event, { cwd, sessionId }) => {
-  if (!isValidSessionId(sessionId)) return false
-  const dir = resolveClaudeProjectDir(cwd)
-  if (!dir) return false
-  const claudeRoot = path.join(os.homedir(), '.claude', 'projects')
-  if (!isPathSafe(dir, [claudeRoot])) return false
-  const file = path.join(dir, `${sessionId}.jsonl`)
-  if (!isPathSafe(file, [claudeRoot])) return false
-  if (fs.existsSync(file)) {
-    fs.unlinkSync(file)
-    forgetClaudeSessionTitle(file)
-    try { if (claudeSessionsIndex) claudeSessionsIndex.removeSession(cwd, sessionId) } catch {}
-    return true
+ipcMain.handle('delete-session', async (event, { cwd, sessionId, filePath } = {}) => {
+  if (!isValidSessionId(sessionId)) return { ok: false, error: 'Sesión no válida.' }
+  // La conversación de una ventana con terminal vivo no se borra: claude
+  // seguiría escribiendo y la sesión quedaría a medias.
+  for (const live of sessions.values()) {
+    if (live?.pty && (live.claudeSessionId === sessionId || live.codexSessionId === sessionId)) {
+      return { ok: false, error: 'Esa conversación está abierta en una ventana. Ciérrala antes de borrarla.' }
+    }
   }
-  return false
+  const claudeRoot = path.join(os.homedir(), '.claude', 'projects')
+  // La ruta del listado manda (sesiones de worktree): ver main/session-delete.js.
+  const r = resolveSessionFileToDelete({ sessionId, filePath, cwdDir: resolveClaudeProjectDir(cwd), claudeRoot })
+  if (!r.ok) return r
+  if (!isPathSafe(r.file, [claudeRoot])) return { ok: false, error: 'Ruta no permitida.' }
+  try {
+    fs.unlinkSync(r.file)
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { ok: false, error: 'El fichero de la sesión ya no existe.' }
+    return { ok: false, error: err?.message || String(err) }
+  }
+  forgetClaudeSessionTitle(r.file)
+  try { if (claudeSessionsIndex) claudeSessionsIndex.removeSession(cwd, sessionId) } catch {}
+  return { ok: true }
 })
 
 ipcMain.handle('update-session-title', async (_event, { cwd, sessionId, title }) => {
@@ -4887,19 +4901,16 @@ ipcMain.handle('update-session-title', async (_event, { cwd, sessionId, title })
     if (!isPathSafe(dir, [claudeRoot])) return { ok: false, error: 'Path not allowed' }
     const file = path.join(dir, `${sessionId}.jsonl`)
     if (!isPathSafe(file, [claudeRoot])) return { ok: false, error: 'Path not allowed' }
-    // PERF-H8: lectura async + write async para no bloquear main en transcripts grandes.
-    let raw
+    // Se AÑADE una línea custom-title (formato del /rename de Claude Code) en
+    // vez de reescribir el transcript: reescribirlo bajo una sesión viva perdía
+    // lo que claude escribiera entre medias y movía los offsets del relay y la
+    // voz. Ver main/session-custom-title.js.
     try {
-      raw = await fs.promises.readFile(file, 'utf-8')
-    } catch (err) {
-      if (err && err.code === 'ENOENT') return { ok: false, error: 'No encontré el archivo de sesión.' }
-      throw err
+      await fs.promises.access(file)
+    } catch {
+      return { ok: false, error: 'No encontré el archivo de sesión.' }
     }
-    const { updated, text: finalText } = retitleTranscript(raw, nextTitle)
-    if (!updated) {
-      return { ok: false, error: 'No encontré un mensaje de usuario para renombrar en esta sesión.' }
-    }
-    await atomicWriteFileAsync(file, finalText, 'utf-8')
+    await appendCustomTitle(file, sessionId, nextTitle)
     let stat = null
     try { stat = await fs.promises.stat(file) } catch {}
     rememberClaudeSessionTitle(file, {
@@ -5044,6 +5055,12 @@ registerProfilesEnterpriseIpc({
 
 ipcMain.handle('save-app-config', async (event, partialConfig) => {
   const previousDefault = appConfig.cli.defaultCli
+  // Foto PREVIA para decidir si el terminal de esta ventana se reinicia
+  // (main/config-save-pty.js): setActiveCli de más abajo ya mata el PTY.
+  const prevCliCfg = { ...appConfig.cli }
+  const sBefore = getSessionByEvent(event)
+  const prevActiveCli = sBefore?.activeCli
+  const hadPty = !!sBefore?.pty
   // SEC-H2/H3: allowlist estricta. enterprise.roles/operators/enabled NO se aceptan
   // desde este canal (usar 'enterprise:save-config'). lanServer.authToken NO se acepta
   // desde renderer. cli/telegram filtrados por campos válidos.
@@ -5131,7 +5148,14 @@ ipcMain.handle('save-app-config', async (event, partialConfig) => {
     telegram: telegramResult,
     warnings,
     config: appConfig,
-    lan: getLanServerStatus()
+    lan: getLanServerStatus(),
+    ptyRestart: decidePtyRestartOnSave({
+      prevCli: prevCliCfg,
+      nextCli: appConfig.cli,
+      prevActiveCli,
+      nextActiveCli: s?.activeCli,
+      hadPty
+    })
   }
 })
 

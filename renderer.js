@@ -2698,7 +2698,7 @@ btnTheme.addEventListener('click', () => {
 btnMinimize.addEventListener('click', () => window.api.minimizeWindow())
 btnClose.addEventListener('click', () => window.api.closeWindow())
 document.getElementById('drag-area').addEventListener('dblclick', () => window.api.toggleMaximize())
-async function fullRestart(cwd) {
+async function fullRestart(cwd, { resume = false } = {}) {
   const requestedCwd = normalizeNonEmpty(cwd)
   if (fullRestartInFlight) {
     if (requestedCwd) queuedFullRestartCwd = requestedCwd
@@ -2716,7 +2716,7 @@ async function fullRestart(cwd) {
     fitAndSync()
     term.reset()
     term.clear()
-    await window.api.restartPty(targetCwd || undefined, term.cols, term.rows)
+    await window.api.restartPty(targetCwd || undefined, term.cols, term.rows, { resume })
     await refreshSessionStrip(true)
     await refreshHealth(true)
     fitAndSync()
@@ -3409,8 +3409,12 @@ btnSaveSettings.addEventListener('click', async () => {
   // luego, así que el gate debe reflejarlo pase lo que pase con el restart.
   await updateVoiceCliAvailability(currentCli)
   try {
-    await fullRestart()
-    term.focus()
+    // Solo si cambió lo que corre en el terminal (main/config-save-pty.js):
+    // antes cualquier ajuste mataba el turno y abría conversación nueva.
+    if (result.ptyRestart?.restart) {
+      await fullRestart(undefined, { resume: !!result.ptyRestart.resume })
+      term.focus()
+    }
   } catch (err) {
     showStatus(errorMessage(err), 'error', 7000)
     await refreshSettings()
@@ -5005,7 +5009,13 @@ async function openSessions() {
       } else {
         if (!confirm(`¿Borrar esta sesión?\n\n${s.preview}`)) return
       }
-      await window.api.deleteSession(cwd, s.id)
+      // La fila solo se quita si de verdad se borró: antes desaparecía igual
+      // y volvía a salir en la siguiente apertura.
+      const res = await window.api.deleteSession(cwd, s.id, s.path || null)
+      if (!res?.ok) {
+        showStatus(`No se pudo borrar: ${res?.error || 'error desconocido'}`, 'error', 6000)
+        return
+      }
       sessionLinksCache.delete(s.id)
       row.remove()
       if (!sessionsList.querySelector('.session-row')) sessionsEmpty.classList.remove('hidden')
