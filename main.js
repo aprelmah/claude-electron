@@ -1314,14 +1314,16 @@ async function relayThroughPty(session, prompt, { onText, signal, mode } = {}) {
   // resumida (--resume) sigue escribiendo en el proyecto original. Ver
   // findRelayTranscript.
   const relayCwds = relayCwdCandidates(session)
-  let transcript = targetCli === 'claude'
-    ? findRelayTranscript({ sessionId: session.claudeSessionId || null, cwds: relayCwds })
+  // Búsquedas EXACTAS: sin sessionId (o sin su fichero) no se coge "el más
+  // reciente" —sería otra conversación si está activa, y antes además se
+  // guardaba en la sesión—. El fichero de este turno se descubre en el poll
+  // por el TEXTO del prompt (detectForkedRelayTranscript) y solo entonces se
+  // aprende el id: verificado, no adivinado.
+  let transcript = targetCli === 'claude' && session.claudeSessionId
+    ? findRelayTranscript({ sessionId: session.claudeSessionId, cwds: relayCwds, exact: true })
     : null
   let baseOffset = transcript?.size || 0
-  const preferredSessionId = targetCli === 'claude'
-    ? (session.claudeSessionId || transcript?.sessionId || null)
-    : null
-  if (targetCli === 'claude' && !session.claudeSessionId && preferredSessionId) session.claudeSessionId = preferredSessionId
+  const preferredSessionId = targetCli === 'claude' ? (session.claudeSessionId || null) : null
 
   session.relayActive = true
 
@@ -1393,7 +1395,8 @@ async function relayThroughPty(session, prompt, { onText, signal, mode } = {}) {
       if (!transcript) {
         const found = findRelayTranscript({
           sessionId: session.claudeSessionId || preferredSessionId,
-          cwds: relayCwds
+          cwds: relayCwds,
+          exact: true
         })
         if (found) {
           transcript = found
@@ -1532,7 +1535,8 @@ async function relayThroughPty(session, prompt, { onText, signal, mode } = {}) {
         try {
           const fresh = findRelayTranscript({
             sessionId: session.claudeSessionId || preferredSessionId,
-            cwds: relayCwds
+            cwds: relayCwds,
+            exact: true
           })
           if (fresh) {
             transcript = fresh
@@ -1578,6 +1582,25 @@ async function relayThroughPty(session, prompt, { onText, signal, mode } = {}) {
         transcriptPoll = setInterval(() => {
           if (finalized) return
           try {
+            // Aún sin fichero (ventana sin sessionId, o id sin .jsonl todavía):
+            // se busca el que, desde la foto pre-write, contiene ESTE prompt.
+            // Es la única señal que no confunde a dos conversaciones vivas.
+            if (!transcript) {
+              const now = Date.now()
+              if (now - lastForkCheckAt < 1000) return
+              lastForkCheckAt = now
+              const found = detectForkedRelayTranscript({
+                cwds: relayCwds,
+                before: dirSnapsBefore,
+                excludeSessionId: null,
+                promptMarker: message
+              })
+              if (!found) return
+              transcript = { filePath: found.filePath, sessionId: found.sessionId, size: found.baseOffset, mtimeMs: 0 }
+              baseOffset = found.baseOffset
+              lastPolledSize = found.baseOffset
+              session.claudeSessionId = found.sessionId
+            }
             // Si el fichero no ha crecido no hay nada nuevo: un stat en vez de
             // parsear. Sin esto el poll trabaja en balde 3 veces por segundo.
             if (transcript) {

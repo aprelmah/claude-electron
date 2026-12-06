@@ -67,7 +67,12 @@ function createRelayTranscriptHelpers({
   //
   // Estrategia: el fichero se llama <sessionId>.jsonl, así que se busca por
   // nombre — primero en los cwds conocidos, luego en todo ~/.claude/projects.
-  function findRelayTranscript({ sessionId, cwds = [] } = {}) {
+  //
+  // exact:true → o el fichero de ESE sessionId, o null. Sin él, a falta de
+  // fichero se devuelve el .jsonl más reciente: vale para PINTAR, jamás para
+  // decidir de quién es un turno ni para persistir un id (regla dura).
+  function findRelayTranscript({ sessionId, cwds = [], exact = false } = {}) {
+    if (exact && !sessionId) return null
     const dirs = []
     for (const cwd of cwds) {
       if (!cwd) continue
@@ -103,6 +108,8 @@ function createRelayTranscriptHelpers({
         }
       } catch {}
     }
+
+    if (exact) return null
 
     // Sin sessionId (o sesión aún sin fichero): el .jsonl más reciente de los
     // directorios candidatos.
