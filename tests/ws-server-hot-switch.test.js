@@ -9,6 +9,7 @@ const { WebSocket } = require('ws')
 
 const REPO_ROOT = path.resolve(__dirname, '..')
 const { createLanWsServer } = require(path.join(REPO_ROOT, 'main', 'ws-server.js'))
+const PORTS = require('./helpers/test-ports').forFile(__filename)
 
 function mkTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`))
@@ -137,7 +138,7 @@ test('hot session switch: cambia de sesión X a Y reutilizando el mismo socket',
   const clientHtmlPath = path.join(base, 'client.html')
   fs.writeFileSync(clientHtmlPath, '<!doctype html><title>test</title>', 'utf8')
 
-  const port = 16800 + Math.floor(Math.random() * 200)
+  const port = PORTS.next()
   const server = buildServer({ port, clientHtmlPath, cwd })
 
   try {
@@ -192,7 +193,7 @@ test('hot session switch: conflicto con lock ajeno deja sesión original intacta
   const clientHtmlPath = path.join(base, 'client.html')
   fs.writeFileSync(clientHtmlPath, '<!doctype html><title>test</title>', 'utf8')
 
-  const port = 16400 + Math.floor(Math.random() * 200)
+  const port = PORTS.next()
   const server = buildServer({ port, clientHtmlPath, cwd })
 
   try {

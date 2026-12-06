@@ -9,6 +9,7 @@ const { WebSocket } = require('ws')
 
 const REPO_ROOT = path.resolve(__dirname, '..')
 const { createLanWsServer } = require(path.join(REPO_ROOT, 'main', 'ws-server.js'))
+const PORTS = require('./helpers/test-ports').forFile(__filename)
 
 function mkTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`))
@@ -137,7 +138,7 @@ test('listado de sesiones por CLI: claude por defecto, codex bajo petición expl
     ]
   }
 
-  const port = 16200 + Math.floor(Math.random() * 400)
+  const port = PORTS.next()
   const server = buildServer({ port, clientHtmlPath, cwd, sessionsByCli })
 
   try {
@@ -190,7 +191,7 @@ test('listado codex devuelve lista vacía cuando el backend no expone sesiones',
     claude: [{ id: 'cl-only', preview: 'única', mtime: Date.now(), size: 100, msgCount: 1 }],
     codex: []
   }
-  const port = 16650 + Math.floor(Math.random() * 200)
+  const port = PORTS.next()
   const server = buildServer({ port, clientHtmlPath, cwd, sessionsByCli })
 
   try {

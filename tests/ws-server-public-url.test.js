@@ -11,16 +11,11 @@ const os = require('os')
 const path = require('path')
 
 const { createLanWsServer } = require('../main/ws-server')
+const PORTS = require('./helpers/test-ports').forFile(__filename)
 
-// Banda propia 13400–13600, disjunta de los demás ficheros ws-server
-// (12000–14000 acl, 14000–17900 resto, 18300 invite, 18500–19900 auth-token)
-// y FUERA del rango efímero del SO (49152–65535).
-let __portCursor = 13400 + (Math.floor(Math.random() * 100) & ~1)
+// Banda propia en tests/helpers/test-ports.js (disjunta y fuera del rango efímero).
 function freePort() {
-  const p = __portCursor
-  __portCursor += 2
-  if (__portCursor > 13600) __portCursor = 13400
-  return p
+  return PORTS.next()
 }
 
 function makeFixture() {
