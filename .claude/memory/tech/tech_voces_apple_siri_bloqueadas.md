@@ -38,3 +38,16 @@ Las voces instalables en el sistema que SÍ aparecerían solas en el desplegable
 ## Dónde están las sondas
 
 Se escribieron en el scratchpad de la sesión (`probe-siri.swift`, `probe-tts*.swift`) y no se conservan: lo que importa son los resultados de la tabla. Si alguna vez hay que rehacerlas, el patrón es `dlopen` del framework privado + `objc_copyMethodList` sobre la metaclase + `perform` del selector.
+
+## Reconfirmado 2026-09-06 (Luismi volvió a pedirlo)
+
+Ya no son "12 identificadores candidatos": los identificadores REALES de las dos voces descargadas salen de `defaults read com.apple.speech.voice.prefs` → `SpeechDataInstallationLog`:
+
+- `com.apple.speech.synthesis.voice.custom.siri.luisa.premium` (Siri Voz 1)
+- `com.apple.speech.synthesis.voice.custom.siri.vincent.premium` (Siri Voz 2)
+
+`AVSpeechSynthesisVoice(identifier:)` con esos dos exactos → **nil** (Monica con el mismo patrón → OK). El listado público sigue dando 5 voces es-*, ninguna Siri. La marca `custom.siri.*` confirma que van por Mobile Assets + TextToSpeech.framework, capado por entitlement.
+
+Dato extra: `SelectedVoiceName = Jorge` en esa plist — la voz "del sistema" que ve la app es la de la API clásica, no la elegida en Contenido leído. Cierra también la vía "usar `say` sin -v".
+
+Coste de la recomprobación: 3 minutos. Si vuelve a salir, esta sección basta — no rehacer sondas.
