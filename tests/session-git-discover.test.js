@@ -102,3 +102,26 @@ test('discover: worktree de repo borrado se ignora sin lanzar', async () => {
   assert.deepEqual(found, [])
   assert.ok(fs.existsSync(ws.worktreePath), 'no se toca lo que no se puede resolver')
 })
+
+test('discover: el worktree de una DELEGACIÓN no es huérfano — se queda para revisión', async () => {
+  const root = mkTmp('sg-wt-')
+  const repo = initRepo()
+  const sg = makeSg(root)
+  const deleg = await sg.prepareSessionWorkspace({ realCwd: repo, kind: 'delegation' })
+  const ventana = await sg.prepareSessionWorkspace({ realCwd: repo })
+  assert.ok(deleg && ventana)
+  assert.match(deleg.branch, /^poweragent\/delegation-/, 'la delegación lleva rama propia')
+  assert.match(ventana.branch, /^poweragent\/session-/, 'la ventana normal no cambia')
+  fs.writeFileSync(path.join(deleg.workCwd, 'propuesta.txt'), 'cambio para revisar\n')
+
+  const found = await sg.discoverUnregisteredWorkspaces({ knownWorktreePaths: [] })
+  assert.deepEqual(found.map((e) => e.branch), [ventana.branch], 'solo la ventana se trata como huérfana')
+
+  // El arranque completo (recover + sweep) no toca la delegación: ni merge ni push.
+  await sg.recoverOrphanedWorkspaces({ entries: found })
+  await sg.sweepOrphans({ realCwds: [repo] })
+  assert.ok(fs.existsSync(path.join(deleg.workCwd, 'propuesta.txt')), 'el worktree de la delegación conserva sus cambios')
+  assert.ok(!fs.existsSync(path.join(repo, 'propuesta.txt')), 'nada de la delegación llega al repo real')
+  const branches = execFileSync('git', ['branch', '--list', deleg.branch], { cwd: repo }).toString()
+  assert.ok(branches.includes(deleg.branch), 'la rama de la delegación sigue viva')
+})

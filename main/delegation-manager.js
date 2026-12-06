@@ -149,7 +149,10 @@ function createDelegationManager({
     let childCwd = item.cwd
     try {
       if (typeof prepareWorkspace === 'function' && item.cwd) {
-        workspace = await prepareWorkspace({ realCwd: item.cwd, delegationId: item.id })
+        // kind 'delegation' → rama poweragent/delegation-*: sin ella el
+        // arranque siguiente toma el worktree por una ventana huérfana y lo
+        // mergea y pushea solo, cuando se dejó aquí para revisión.
+        workspace = await prepareWorkspace({ realCwd: item.cwd, delegationId: item.id, kind: 'delegation' })
         if (workspace?.workCwd) {
           childCwd = workspace.workCwd
           item.workspacePath = workspace.worktreePath || workspace.workCwd

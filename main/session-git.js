@@ -10,6 +10,13 @@ const { execFile } = require('node:child_process')
 
 const GIT_TIMEOUT_MS = 15000
 
+// Las delegaciones (main/delegation-manager.js) comparten worktreesRoot con las
+// ventanas pero su trabajo se queda PARA REVISIÓN. Con la rama session-* el
+// arranque las tomaba por ventanas huérfanas y las mergeaba y pusheaba solas;
+// discover/recover/sweep solo miran poweragent/session-*, así que una rama con
+// prefijo propio queda fuera de todo eso por construcción.
+const DELEGATION_BRANCH_PREFIX = 'poweragent/delegation-'
+
 // Nombre del worktree de un repo: determinista y sin estado, así que sirve en los
 // dos sentidos — para crearlo y para saber a qué proyecto pertenece un cwd que ya
 // existe. Lo segundo hace falta porque los rollouts de codex guardan el cwd donde
@@ -63,11 +70,13 @@ function createSessionGit({
   // add+commit en el repo real y `worktree add` toca el mismo index — un
   // prepare concurrente con un finalize (o con otro prepare) compiten por el
   // index.lock y el perdedor degrada la sesión sin motivo real.
-  function prepareSessionWorkspace({ realCwd } = {}) {
-    return enqueuePorRepo(String(realCwd || ''), () => doPrepareSessionWorkspace({ realCwd }))
+  // kind: 'delegation' → rama poweragent/delegation-<key>; cualquier otro
+  // valor (o ninguno) → la rama de ventana de siempre.
+  function prepareSessionWorkspace({ realCwd, kind } = {}) {
+    return enqueuePorRepo(String(realCwd || ''), () => doPrepareSessionWorkspace({ realCwd, kind }))
   }
 
-  async function doPrepareSessionWorkspace({ realCwd }) {
+  async function doPrepareSessionWorkspace({ realCwd, kind }) {
     try {
       if (!realCwd) return null
       // isEnabled recibe el cwd real: el aislamiento puede estar apagado
@@ -91,7 +100,7 @@ function createSessionGit({
         return null
       }
       const key = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`
-      const branch = `poweragent/session-${key}`
+      const branch = `${kind === 'delegation' ? DELEGATION_BRANCH_PREFIX : 'poweragent/session-'}${key}`
       const worktreePath = path.join(worktreesRoot, `${slugFor(realCwd)}-${key}`)
       // Prefijo del subdirectorio respecto a la raíz del repo (vacío en la
       // raíz). Se calcula ANTES de crear el worktree: si falla, no queda nada
@@ -368,6 +377,9 @@ function createSessionGit({
           if (!fs.existsSync(path.join(worktreePath, '.git'))) continue
 
           const branch = await git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath)
+          // Solo ramas de VENTANA. Una delegación (poweragent/delegation-*)
+          // no es huérfana sino trabajo pendiente de revisión: recuperarla la
+          // mergearía y pushearía sin que nadie la hubiera mirado.
           if (!branch.startsWith('poweragent/session-')) continue
 
           // La raíz del repo principal es el primer 'worktree' del porcelain.
@@ -401,8 +413,10 @@ function createSessionGit({
         const realCwd = String(entry?.realCwd || '')
         const branch = String(entry?.branch || '')
         const worktreePath = String(entry?.worktreePath || '')
+        // realCwd viaja en cada resultado: el aviso de lo que no se integró
+        // (session-git-recovery-report.js) tiene que decir en QUÉ repo vive la rama.
         if (!realCwd || !branch || !worktreePath || !fs.existsSync(worktreePath)) {
-          results.push({ claudeSessionId, branch, outcome: 'gone' })
+          results.push({ claudeSessionId, realCwd, branch, outcome: 'gone' })
           continue
         }
         // Coherencia con prepare: si la sesión corría en un subdirectorio del
@@ -423,10 +437,16 @@ function createSessionGit({
         }
         try { copySessionsHome({ realCwd: ws.realCwd, workCwd: ws.workCwd }) } catch { /* fail-open */ }
         const r = await finalizeSessionWorkspace(ws)
-        results.push({ claudeSessionId, branch, outcome: r?.outcome || 'error', detail: r?.detail })
+        results.push({ claudeSessionId, realCwd, branch, outcome: r?.outcome || 'error', detail: r?.detail })
       } catch (err) {
         log.warn?.(`[session-git] recover falló (${claudeSessionId}): ${err?.message || err}`)
-        results.push({ claudeSessionId, outcome: 'error', detail: String(err?.message || err) })
+        results.push({
+          claudeSessionId,
+          realCwd: String(entry?.realCwd || ''),
+          branch: String(entry?.branch || ''),
+          outcome: 'error',
+          detail: String(err?.message || err)
+        })
       }
     }
     return results

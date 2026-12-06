@@ -145,6 +145,7 @@ const { createExecutor } = require('./scheduler/executor')
 const { createSinks, createInboxSink } = require('./scheduler/sinks')
 const { createPersistence } = require('./scheduler/persistence')
 const { createDelegationManager } = require('./main/delegation-manager')
+const { summarizeRecovery } = require('./main/session-git-recovery-report')
 const { createInbox } = require('./main/tasks-inbox')
 const { createSessionLinks } = require('./main/session-links')
 const cronPresets = require('./scheduler/cron-presets')
@@ -3953,6 +3954,23 @@ app.whenReady().then(async () => {
         for (const r of results || []) {
           try { sessionGitMap.markFinalized(r.claudeSessionId) } catch {}
         }
+        // La recuperación se tragaba los conflictos: el aviso solo existía en el
+        // finalize normal. Un único aviso agregado; las ramas quedan vivas.
+        const report = summarizeRecovery(results)
+        if (report) {
+          console.warn('[session-git]', report.body)
+          notifyNative({
+            title: report.title,
+            body: report.body,
+            fallback: () => {
+              try {
+                const box = { type: 'warning', title: report.title, message: 'Sesiones sin integrar', detail: report.body, buttons: ['Entendido'] }
+                const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed())
+                if (win) dialog.showMessageBox(win, box); else dialog.showMessageBox(box)
+              } catch {}
+            }
+          })
+        }
         await sessionGit.sweepOrphans({
           realCwds: [
             ...Object.values(sessionGitMap.all()).map((e) => e.realCwd),
@@ -3970,7 +3988,9 @@ app.whenReady().then(async () => {
         userDataDir: app.getPath('userData'),
         maxConcurrent: 3,
         broadcast: broadcastToAllWindows,
-        prepareWorkspace: ({ realCwd }) => sessionGit?.prepareSessionWorkspace({ realCwd }),
+        // Rama poweragent/delegation-*: el arranque NO la integra (antes caía en
+        // el discover de huérfanos y se mergeaba y pusheaba sola). Se queda para revisión.
+        prepareWorkspace: (opts) => sessionGit?.prepareSessionWorkspace({ ...opts, kind: 'delegation' }),
         finalizeWorkspace: (workspace) => sessionGit?.finalizeSessionWorkspace(workspace),
         runChild: ({ cli, ...opts }) => cli === 'codex'
           ? runCodexHeadless({ ...opts, origin: 'delegation' })
