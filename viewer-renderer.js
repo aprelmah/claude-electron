@@ -97,7 +97,22 @@
     else showToast(res && res.reason ? res.reason : 'No se pudo leer el documento')
   }
 
+  function formatSize(bytes) {
+    const n = Number(bytes) || 0
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB'
+    return (n / 1024).toFixed(1) + ' KB'
+  }
+
   function renderImage(res, p) {
+    // Por encima del tope (20 MB) main ya no la lee: pasarla a base64 por IPC
+    // congelaba la app. Se avisa en vez de pintar una imagen rota.
+    if (res.tooLarge || typeof res.base64 !== 'string') {
+      const max = res.maxBytes ? ' · máximo ' + formatSize(res.maxBytes) : ''
+      el.host.innerHTML = `<div id="binary-msg"><strong>Imagen demasiado grande para previsualizar</strong><span>${escapeHtml(formatSize(res.size) + max)}</span></div>`
+      el.btnSave.disabled = true
+      el.btnSpeak.disabled = true
+      return
+    }
     const ext = (p.split('.').pop() || '').toLowerCase()
     const mime = ext === 'svg' ? 'image/svg+xml' : `image/${ext === 'jpg' ? 'jpeg' : ext}`
     el.host.innerHTML = `<div id="image-wrap"><img src="data:${mime};base64,${res.base64}" alt=""/></div>`
@@ -105,9 +120,10 @@
     el.btnSpeak.disabled = true
   }
 
+  // main ya solo manda el tamaño de los binarios (no el contenido): es lo
+  // único que se pinta aquí.
   function renderBinary(res) {
-    const kb = (res.size / 1024).toFixed(1)
-    el.host.innerHTML = `<div id="binary-msg"><strong>Archivo binario</strong><span>${kb} KB · no editable</span></div>`
+    el.host.innerHTML = `<div id="binary-msg"><strong>Archivo binario</strong><span>${escapeHtml(formatSize(res.size))} · no editable</span></div>`
     el.btnSave.disabled = true
     el.btnSpeak.disabled = true
   }
