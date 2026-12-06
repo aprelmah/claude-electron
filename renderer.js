@@ -1730,7 +1730,7 @@ function renderEnterpriseLists() {
       const enabledPermCount = ENTERPRISE_PERMISSION_KEYS.filter((key) => role.permissions?.[key]).length
       item.innerHTML = `
         <div class="enterprise-item-title">${escapeHtml(role.name || role.id)}</div>
-        <div class="enterprise-item-meta">${role.id} · ${enabledPermCount} permisos · roots ${role.allowedRoots.length}</div>
+        <div class="enterprise-item-meta">${escapeHtml(role.id)} · ${enabledPermCount} permisos · roots ${Number(role.allowedRoots?.length) || 0}</div>
       `
       item.addEventListener('click', () => {
         enterpriseSelection = { type: 'role', id: role.id }
@@ -1751,7 +1751,7 @@ function renderEnterpriseLists() {
       const modeLabel = operator.enabled ? 'ON' : 'OFF'
       item.innerHTML = `
         <div class="enterprise-item-title">${escapeHtml(operator.name || operator.id)}</div>
-        <div class="enterprise-item-meta">${operator.id} · ${operator.username || '-'} · ${roleLabel} · ${profileLabel} · ${modeLabel}</div>
+        <div class="enterprise-item-meta">${escapeHtml(operator.id)} · ${escapeHtml(operator.username || '-')} · ${escapeHtml(roleLabel)} · ${escapeHtml(profileLabel)} · ${modeLabel}</div>
       `
       item.addEventListener('click', () => {
         enterpriseSelection = { type: 'operator', id: operator.id }
@@ -3483,10 +3483,17 @@ window.addEventListener('drop', (e) => {
 let mediaRecorder = null
 let audioChunks = []
 let recording = false
+// recording solo se marcaba tras responder getUserMedia: un doble clic (o
+// Cmd+Shift+M mantenido) lanzaba DOS grabaciones y la primera quedaba huérfana
+// con el micro de macOS encendido hasta recargar. Se marca ANTES del await.
+let micStarting = false
 
 async function startRecording() {
+  if (recording || micStarting) return
+  micStarting = true
+  let stream = null
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true })
     audioChunks = []
     mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' })
 
@@ -3517,7 +3524,10 @@ async function startRecording() {
     btnMic.classList.add('recording')
     showStatus('● Grabando… (clic para parar)', 'rec')
   } catch (err) {
+    if (stream && !recording) { try { stream.getTracks().forEach(t => t.stop()) } catch {} }
     showStatus(`Sin micro: ${err.message || err}`, 'error', 4000)
+  } finally {
+    micStarting = false
   }
 }
 
@@ -3537,6 +3547,7 @@ btnMic.addEventListener('click', () => {
 window.addEventListener('keydown', (e) => {
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === 'm') {
     e.preventDefault()
+    if (e.repeat) return // tecla mantenida: un solo arranque/parada
     recording ? stopRecording() : startRecording()
   }
 })
