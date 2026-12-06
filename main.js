@@ -2347,17 +2347,7 @@ function startPty(session, cols, rows, cwd, args = []) {
       if (s && s.win && !s.win.isDestroyed()) s.win.webContents.send('pty-exit')
     }
     if (s && s.pty === proc) {
-      // Espejo LAN: avisar a los espejos enganchados de que el PTY murió.
-      if (s.mirrorWatchers?.size) {
-        for (const watcher of Array.from(s.mirrorWatchers.values())) {
-          try { watcher.onExit({}) } catch {}
-        }
-        s.mirrorWatchers.clear()
-      }
-      try { s.mirrorGovernor?.dispose() } catch {}
-      s.mirrorGovernor = null
-      s.mirrorChunks = null
-      s.mirrorChunksBytes = 0
+      releaseMirrorWatchers(s)
       try { subchatManager.close(s.wcId, 'parent-pty-closed') } catch {}
       releaseVoiceMode(s.wcId)
       if (typeof s.relayCancel === 'function') {
@@ -2380,6 +2370,26 @@ function startPty(session, cols, rows, cwd, args = []) {
   return proc
 }
 
+// Espejo LAN: avisar a los espejos enganchados de que SU PTY murió y soltar
+// gobernador y ring. La llaman el onExit del PTY y killPty: killPty pone
+// s.pty = null antes de que llegue el onExit, cuya guarda (s.pty === proc) se
+// saltaba entonces la limpieza — tras reiniciar o cambiar de CLI el móvil
+// seguía enganchado escribiendo al PTY NUEVO, el resize del Mac se ignoraba
+// y el replay mezclaba bytes del anterior.
+function releaseMirrorWatchers(s) {
+  if (!s) return
+  if (s.mirrorWatchers?.size) {
+    for (const watcher of Array.from(s.mirrorWatchers.values())) {
+      try { watcher.onExit({}) } catch {}
+    }
+    s.mirrorWatchers.clear()
+  }
+  try { s.mirrorGovernor?.dispose() } catch {}
+  s.mirrorGovernor = null
+  s.mirrorChunks = null
+  s.mirrorChunksBytes = 0
+}
+
 function killPty(session) {
   if (!session) return
   try { subchatManager.close(session.wcId, 'parent-pty-closed') } catch {}
@@ -2395,6 +2405,7 @@ function killPty(session) {
     err.name = 'RelayPtyClosed'
     try { session.relayCancel(err) } catch {}
   }
+  releaseMirrorWatchers(session)
   session.pty._alive = false
   try { session.pty.kill() } catch {}
   session.pty = null
