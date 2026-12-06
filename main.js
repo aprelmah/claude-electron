@@ -4115,6 +4115,9 @@ app.whenReady().then(async () => {
 
     whatsappClient = createWhatsAppClient({
       buildRuntimeEnv,
+      // Suelo de --model del auto-reply: sin él, con el bot en «Default» el spawn
+      // salía sin --model y reaparecía el gate de contexto 1M (regla del runbook).
+      getDefaultModel: getClaudeModel,
       transcribeAudio: (mediaPath) => transcribeAudioFile(mediaPath, buildRuntimeEnv()),
       onAutoReplySent: ({ jid, ok, mode, reason, text, error }) => {
         const chars = String(text || '').length

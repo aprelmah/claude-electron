@@ -22,16 +22,109 @@ const { sanitizeChannelText } = require('../main/untrusted-input')
 // por ningún camino los MCP, hooks ni instrucciones personales de Luismi.
 const ISOLATION_ARGS = ['--tools', '', '--no-session-persistence', '--strict-mcp-config', '--setting-sources', '']
 
+// Regla del runbook: todo spawn de claude pasa --model o reaparece el gate de
+// contexto 1M (bug_claude_1m_credits). Con el modelo del bot en "Default" la
+// ruta de persona salía SIN --model. Suelo por estructura: aunque un llamador
+// olvide el modelo, buildClaudeArgs no deja salir un spawn sin él.
+const MODEL_FLOOR = 'sonnet'
+
+function cleanModelName(v) {
+  return typeof v === 'string' ? v.trim() : ''
+}
+
+// Modelo del bot si lo tiene; si no, el modelo por defecto del CLI que inyecte
+// main.js (getDefaultModel); si tampoco, el suelo. Una inyección que lanza o
+// devuelve basura no puede dejar el spawn sin --model.
+function resolveReplyModel(model, getDefaultModel) {
+  const own = cleanModelName(model)
+  if (own) return own
+  if (typeof getDefaultModel === 'function') {
+    try {
+      const injected = cleanModelName(getDefaultModel())
+      if (injected) return injected
+    } catch {}
+  }
+  return MODEL_FLOOR
+}
+
 function buildClaudeArgs({ prompt, systemPrompt, model = '', effort = '' }) {
   const args = [
-    '-p', prompt,
+    '-p',
     '--system-prompt', systemPrompt,
     '--output-format', 'text',
     ...ISOLATION_ARGS
   ]
-  if (model) args.push('--model', model)
+  args.push('--model', cleanModelName(model) || MODEL_FLOOR)
   if (effort) args.push('--effort', effort)
+  // El texto del CLIENTE va al final tras '--': un mensaje que empezara por
+  // «-» («- hola», «-50%») lo tomaba claude por una opción y el turno moría con
+  // «unknown option». Mismo arreglo que headless-runners.js.
+  args.push('--', prompt)
   return args
+}
+
+// Kill switch del auto-reply. Apagar el bot sube la "época" (los turnos que
+// arrancaron antes ya no pueden enviar) y además ABORTA el AbortController de
+// esa época: el claude que estaba pensando muere en vez de seguir gastando y
+// acabar en un fallback hacia el cliente. Una época caducada recibe una señal
+// ya abortada, así que tampoco puede arrancar un claude nuevo por despiste.
+function createAutoReplyGate() {
+  let epoch = 0
+  let controller = new AbortController()
+  return {
+    get epoch() { return epoch },
+    isCurrent(e) { return e === epoch },
+    signalFor(e) { return e === epoch ? controller.signal : AbortSignal.abort() },
+    bump() {
+      epoch += 1
+      const prev = controller
+      controller = new AbortController()
+      try { prev.abort() } catch {}
+      return epoch
+    }
+  }
+}
+
+// Turno de la persona libre (sin KB). Vive fuera del cliente para poder probar,
+// sin bridge ni claude reales, lo que de verdad importa: que NADA sale hacia el
+// cliente si el bot se apagó o el chat pasó a manual mientras claude pensaba.
+// Antes el catch mandaba el texto de cortesía sin volver a mirar el kill
+// switch: BOT OFF + un fallo (o el propio abort) = mensaje al cliente igual.
+//   generate()  → promesa con el texto de claude
+//   canReply()  → kill switch vivo (bot ON, época vigente, chat en auto)
+//   onToxic()   → pasa el chat a manual cuando la respuesta no es presentable
+async function runPersonaTurn({ generate, canReply, sanitize, onToxic, send, emit, fallbackText, log = console }) {
+  try {
+    const text = await generate()
+    if (!canReply()) return { mode: 'cancelado' }
+    const safe = sanitize(text)
+    if (!safe) {
+      log.warn('[whatsapp] auto-reply bloqueado por tono agresivo; se usa fallback y se pasa a manual')
+      // onToxic pasa el chat a manual: el fallback va justo después y NO se
+      // re-pregunta canReply (daría false por nuestra propia mano).
+      onToxic()
+      const sent = await send(fallbackText)
+      emit({ ok: !!sent?.ok, mode: 'fallback', reason: 'sanitize', text: fallbackText, error: sent?.error || '' })
+      return { mode: 'fallback' }
+    }
+    const sent = await send(safe)
+    emit({ ok: !!sent?.ok, mode: 'reply', text: safe, error: sent?.error || '' })
+    return { mode: 'reply' }
+  } catch (err) {
+    if (!canReply()) {
+      // Abort por BOT OFF, o fallo con el bot ya apagado / el chat en manual:
+      // se registra, pero hacia el cliente no sale nada.
+      log.warn('[whatsapp] auto-reply cancelado (bot apagado o chat en manual):', err?.message || err)
+      return { mode: 'cancelado' }
+    }
+    log.error('[whatsapp] auto-reply error:', err?.message || err)
+    // Fallback defensivo: evita que el cliente se quede sin respuesta si falla Claude.
+    try {
+      const sent = await send(fallbackText)
+      emit({ ok: !!sent?.ok, mode: 'fallback', reason: 'error', text: fallbackText, error: sent?.error || (err?.message || String(err)) })
+    } catch {}
+    return { mode: 'fallback' }
+  }
 }
 
 function runClaudePersona({ claudeBin, systemPrompt, prompt, env, cwd, timeoutMs = 60_000, signal, model = '', effort = '' }) {
@@ -121,4 +214,13 @@ function buildPrompt({ displayNumber, history, body, maxHistory }) {
   ].join('\n')
 }
 
-module.exports = { runClaudePersona, buildPrompt, buildClaudeArgs, ISOLATION_ARGS }
+module.exports = {
+  runClaudePersona,
+  buildPrompt,
+  buildClaudeArgs,
+  ISOLATION_ARGS,
+  MODEL_FLOOR,
+  resolveReplyModel,
+  createAutoReplyGate,
+  runPersonaTurn
+}
