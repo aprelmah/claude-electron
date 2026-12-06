@@ -90,7 +90,7 @@ const { createViewerSpeech } = require('./main/viewer-speech')
 const voiceRouter = require('./main/voice-router')
 const { registerWindowControlsIpc } = require('./main/window-controls-ipc')
 const {
-  buildLanSessionLegacyRoots,
+  resolveLanAllowedRoots,
   createLanPermissionNormalizer,
   sanitizeLanRequestedModel,
   sanitizeLanRequestedCli,
@@ -687,7 +687,8 @@ function resolveLanSessionConfig(remoteMeta = {}) {
     : { ...DEFAULT_LAN_ROLE_PERMISSIONS }
   const args = buildLanCliArgs(cli, {
     model: requestedModel,
-    effort: requestedEffort
+    effort: requestedEffort,
+    restricted: hasValidInvite
   })
   if (cli === 'claude' && personaResolved) {
     args.push('--append-system-prompt', personaResolved)
@@ -716,11 +717,11 @@ function resolveLanSessionConfig(remoteMeta = {}) {
     profileId: effectiveProfile?.id || activeProfile?.id || DEFAULT_PROFILE_ID,
     personaResolved,
     personaSource: enterpriseContext.personaSource || (personaResolved ? 'operator-or-profile' : 'none'),
-    allowedRoots: hasValidInvite
-      ? (Array.isArray(enterpriseContext.allowedRoots) && enterpriseContext.allowedRoots.length
-          ? [...enterpriseContext.allowedRoots]
-          : buildLanSessionLegacyRoots(cwd))
-      : (Array.isArray(enterpriseContext.allowedRoots) ? [...enterpriseContext.allowedRoots] : buildLanSessionLegacyRoots(cwd)),
+    allowedRoots: resolveLanAllowedRoots({
+      hasValidInvite,
+      cwd,
+      enterpriseRoots: enterpriseContext.allowedRoots
+    }),
     readOnlyRoots: Array.isArray(enterpriseContext.readOnlyRoots) ? [...enterpriseContext.readOnlyRoots] : [],
     allowedMcpServers,
     permissions,
