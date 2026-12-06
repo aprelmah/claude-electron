@@ -8,8 +8,8 @@
 
 - Rama **`mejora/repaso-2026-12`**, PR **#7** abierta contra `main` (sin mergear). Lleva 28+ commits por delante de `origin/main` (`a2e5ffb`). CI verde en cada push de la PR.
 - Tests: **2139 pass, 0 fail, 5 skipped** (suite completa con el Node de Electron, `bash scripts/run-tests.sh`, 27 s).
-- **Deploy PENDIENTE**: `/Applications/POWER-AGENT.app` v1.3.0 sigue con el asar del **2026-08-23 19:10** (`npm run verify` → KO de deploy: 43/170 ficheros distintos de HEAD, esperado). La empaquetada lleva viva desde agosto (pid 24896, lock legítimo).
-- Electron del repo: **43.9.1** — aún SIN probar en dev con la app real (la empaquetada es la de agosto).
+- **Desplegado** el 2026-12-06 22:57: `/Applications/POWER-AGENT.app` v1.3.0, `npm run verify` → OK (170/170 ficheros idénticos a HEAD por contenido, empaquetada viva con ventana, lock legítimo).
+- Electron **43.9.1** probado antes en dev por CDP: ventana, 0 excepciones y 0 errores de consola en el renderer.
 - Bridge de WhatsApp: deshabilitado, no cargado, 3031 libre. Sus cambios (validación de destinos) están en el repo pero NO en `~/.claude/whatsapp-bridge/`.
 
 ## Última sesión (2026-12-06 — repaso general, 5 tandas)
@@ -24,7 +24,7 @@
 
 ## Riesgos abiertos
 
-- **Nada de esto está probado en la app real**: hay que desplegar (cerrando la empaquetada de agosto) y probar primero en dev con Electron 43.9.1.
+- **Desplegado pero sin probar a mano**: falta el uso real de Luismi (ver Próximo paso).
 - `!cmd` del TUI del invitado de cliente sigue SIN sandbox: invitar solo a gente de confianza (`decisions/sandbox_cliente_invitado_pendiente_2026_12_06.md`).
 - `scripts/deploy-wa-bridge.sh` hace `kickstart`, que ARRANCARÍA el bridge: revisarlo antes de desplegar el bridge («siempre parado salvo que yo lo pulse»).
 - Las ramas `poweragent/delegation-*` se acumulan hasta revisarlas a mano.
@@ -32,7 +32,7 @@
 
 ## Próximo paso
 
-- Con OK de Luismi: probar en dev → deploy a `/Applications` verificado por contenido → probar en real (Telegram tras dormir el Mac, una tarea a una hora de reposo, Adjuntar en WhatsApp, guardar Configuración con una conversación abierta).
+- Probar en real: Telegram tras dormir el Mac, una tarea a una hora de reposo, Adjuntar en WhatsApp, guardar Configuración con una conversación abierta, renombrar y borrar sesiones.
 - Después: mergear la PR #7.
 - Pendientes menores: revisar las 2 ramas de sesión de agosto y `git worktree prune` (con OK).
 
