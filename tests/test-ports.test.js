@@ -60,3 +60,21 @@ test('ningún test escribe un puerto a mano: todos piden banda al helper', () =>
   }
   assert.deepStrictEqual(offenders, [], `puertos a mano en: ${offenders.join(', ')}`)
 })
+
+// Un puerto de la banda que ya escucha OTRA aplicación (caso real: Adobe en
+// 127.0.0.1:15292) colgaba el test sin error. next() tiene que saltárselo.
+test('next() se salta los puertos que ya ocupa otro proceso', async () => {
+  const net = require('net')
+  const { busyPortsInBand } = require('./helpers/test-ports')
+  const blocker = net.createServer()
+  // Puerto efímero del SO: no pisa ninguna banda de otro fichero en paralelo.
+  await new Promise((resolve) => blocker.listen({ port: 0, host: '127.0.0.1' }, resolve))
+  const taken = blocker.address().port
+  try {
+    const busy = busyPortsInBand(taken - 1, taken + 1)
+    assert.ok(busy.has(taken), 'el sondeo detecta el puerto ocupado')
+    assert.ok(!busy.has(taken - 1) || !busy.has(taken + 1), 'y no marca todo como ocupado')
+  } finally {
+    blocker.close()
+  }
+})

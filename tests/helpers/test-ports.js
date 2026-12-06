@@ -32,6 +32,41 @@ const BANDS = Object.freeze({
   'telegram-request-timeouts': [19400, 19899]
 })
 
+// Puertos de la banda que YA usa otra aplicación del Mac. Caso real
+// (2026-12-06): Adobe escuchaba en 127.0.0.1:15292; en macOS el servidor de
+// prueba conseguía abrir *:15292 igualmente, pero el cliente conectaba a
+// 127.0.0.1 y le contestaba Adobe — el test se colgaba sin error. Se sondea la
+// banda UNA vez, en un proceso hijo (next() es síncrono y bind no lo es):
+// ~500 binds en local, milisegundos. Si el sondeo falla, no se descarta nada.
+function busyPortsInBand(lo, hi) {
+  if (process.env.TEST_PORTS_NO_PROBE === '1') return new Set()
+  const script = [
+    "const net = require('net')",
+    'const [lo, hi] = process.argv.slice(-2).map(Number)',
+    'const busy = []',
+    'let p = lo',
+    'const step = () => {',
+    '  if (p > hi) { process.stdout.write(JSON.stringify(busy)); return }',
+    '  const port = p++',
+    '  const s = net.createServer()',
+    "  s.once('error', () => { busy.push(port); step() })",
+    "  s.listen({ port, host: '127.0.0.1', exclusive: true }, () => s.close(step))",
+    '}',
+    'step()'
+  ].join('\n')
+  try {
+    const out = require('child_process').execFileSync(process.execPath, ['-e', script, String(lo), String(hi)], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      encoding: 'utf8',
+      timeout: 15000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    })
+    return new Set(JSON.parse(out))
+  } catch {
+    return new Set()
+  }
+}
+
 function bandKey(file) {
   return require('path').basename(String(file)).replace(/\.test\.js$/, '')
 }
@@ -45,14 +80,20 @@ function forFile(file) {
   const [lo, hi] = band
   const slots = Math.floor((hi - lo + 1) / 2)
   let cursor = Math.floor(Math.random() * slots)
+  let busy = null
   return {
     band: [lo, hi],
     next() {
-      const port = lo + cursor * 2
-      cursor = (cursor + 1) % slots
-      return port
+      if (!busy) busy = busyPortsInBand(lo, hi)
+      for (let tries = 0; tries < slots; tries++) {
+        const port = lo + cursor * 2
+        cursor = (cursor + 1) % slots
+        // El servidor LAN abre port y port + 1: los dos tienen que estar libres.
+        if (!busy.has(port) && !busy.has(port + 1)) return port
+      }
+      throw new Error(`test-ports: la banda ${lo}-${hi} de "${key}" está ocupada entera por otras aplicaciones`)
     }
   }
 }
 
-module.exports = { BANDS, RANGE_MIN, RANGE_MAX, forFile, bandKey }
+module.exports = { BANDS, RANGE_MIN, RANGE_MAX, forFile, bandKey, busyPortsInBand }
