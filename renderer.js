@@ -3189,9 +3189,18 @@ function showShareInternetBar({ text, url, canCut, choice, qr } = {}) {
 // de texto como fallback. Cliente = enlace copiado (caduca a los 10 min).
 // mode: 'mirror' = espejo del terminal vivo (mismo hilo); 'session' = copia
 // aislada para un cliente (fork con --resume en su propio worktree).
+// Cada petición de compartir lleva su número: una renovación silenciosa del QR
+// que siga en vuelo cuando el usuario ya pidió otra cosa se descarta al volver.
+let shareInternetGeneration = 0
+
 async function shareSessionViaInternet(mode, { silent = false } = {}) {
   if (!window.api.lanTunnelStart) return
   const isMirror = mode === 'mirror'
+  const generation = ++shareInternetGeneration
+  // Pedir un enlace de cliente apaga la renovación del QR: antes seguía
+  // corriendo y, a los 75 s, cambiaba el enlace de cliente recién copiado por
+  // uno de ESPEJO (control de tu terminal real) sin avisar.
+  if (!isMirror) stopQrAutoRefresh()
   if (btnShareInternet) btnShareInternet.disabled = true
   try {
     // El refresco automático no anuncia nada: repinta el QR y punto. Sin esto,
@@ -3219,11 +3228,14 @@ async function shareSessionViaInternet(mode, { silent = false } = {}) {
     }
     lanMirrorSeen = false
     const invite = await window.api.wsServerCreateSessionInvite?.({ mode: isMirror ? 'mirror' : 'session' })
+    if (generation !== shareInternetGeneration) return
     if (!invite?.ok || !invite.clientUrl) {
       showShareInternetBar({ text: invite?.error || 'No se pudo generar la invitación.', canCut: true })
       return
     }
-    const copied = await window.api.copyText(invite.clientUrl)
+    // El token del espejo va de la PANTALLA a la cámara, jamás por el
+    // portapapeles (que se sincroniza y se pega donde no toca).
+    const copied = isMirror ? false : await window.api.copyText(invite.clientUrl)
     const expires = invite.expiresAt ? new Date(invite.expiresAt).toLocaleTimeString() : ''
     if (isMirror && invite.qrDataUrl) {
       showShareInternetBar({
@@ -3254,6 +3266,8 @@ async function shareSessionViaInternet(mode, { silent = false } = {}) {
 
 if (btnShareInternet) {
   btnShareInternet.addEventListener('click', () => {
+    stopQrAutoRefresh()
+    shareInternetGeneration += 1
     showShareInternetBar({ text: '¿Qué quieres compartir?', choice: true, canCut: lanServerSnapshot?.tunnel?.state === 'running' })
   })
 }
@@ -3278,11 +3292,15 @@ if (btnShareInternetCut) {
   btnShareInternetCut.addEventListener('click', async () => {
     btnShareInternetCut.disabled = true
     try {
-      const res = await window.api.lanTunnelStop?.()
+      // Cortar = túnel fuera Y ninguna invitación sigue valiendo (tampoco el
+      // renewal de 4 h del espejo, que seguía abriendo desde la red local).
+      stopQrAutoRefresh()
+      shareInternetGeneration += 1
+      const res = await window.api.lanAccessRevokeAll?.()
       renderLanStatus(res?.ok !== false ? res : lanServerSnapshot, res?.ok === false ? (res?.error || 'Error') : '')
       if (shareInternetBar) shareInternetBar.hidden = true
-      stopQrAutoRefresh()
-      showStatus('Acceso por internet cortado', 'ok', 4000)
+      const kicked = Number(res?.revoked?.sessions) || 0
+      showStatus(kicked ? `Acceso cortado — ${kicked} conexión(es) remota(s) fuera` : 'Acceso por internet cortado', res?.ok === false ? 'warn' : 'ok', 4000)
     } finally {
       btnShareInternetCut.disabled = false
     }

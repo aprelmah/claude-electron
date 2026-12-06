@@ -97,6 +97,7 @@ contextBridge.exposeInMainWorld('api', {
   wsServerCreateSessionInvite: (payload) => ipcRenderer.invoke('ws-server:create-session-invite', payload || {}),
   lanTunnelStart: () => ipcRenderer.invoke('lan-tunnel:start'),
   lanTunnelStop: () => ipcRenderer.invoke('lan-tunnel:stop'),
+  lanAccessRevokeAll: () => ipcRenderer.invoke('lan-access:revoke-all'),
   getPendingProposal: () => ipcRenderer.invoke('proposal:get-pending'),
   proposalApprove: (id) => ipcRenderer.invoke('proposal:approve', { id }),
   proposalReject: (id) => ipcRenderer.invoke('proposal:reject', { id }),

@@ -104,7 +104,7 @@
     // Sello visible en la barra: una pestaña vieja reconectada por el renewal
     // NO se recarga sola y ejecuta código antiguo — sin el sello es imposible
     // saber desde el móvil qué build está corriendo (día entero perdido así).
-    const PAGE_VERSION = 'v10'
+    const PAGE_VERSION = 'v11'
     const $ = (id) => document.getElementById(id)
     const statusEl = $('status')
     const statusText = $('status-text')
@@ -415,9 +415,23 @@
     // ── Conexión ──
     const q = new URLSearchParams(location.search)
     // El invite del QR es 1 uso / 90 s: se quema al conectar. El servidor manda
-    // entonces un RENEWAL por el WS que lo sustituye (variable + URL, para que
-    // reconexiones y recargas de página sigan vivas hasta su techo de 4 h).
-    let invite = q.get('invite') || ''
+    // entonces un RENEWAL por el WS que lo sustituye, para que reconexiones y
+    // recargas sigan vivas hasta su techo de 4 h. Vive en sessionStorage (de esta
+    // pestaña), NUNCA en la URL: la URL acaba en el historial y en su sincronización
+    // con la nube, y el renewal es una llave de 4 h a tu terminal.
+    const INVITE_KEY = 'pa-mirror-invite'
+    const readSavedInvite = () => { try { return sessionStorage.getItem(INVITE_KEY) || '' } catch { return '' } }
+    const saveInvite = (v) => { try { sessionStorage.setItem(INVITE_KEY, v) } catch {} }
+    // Un QR recién escaneado manda sobre lo guardado; después se borra de la URL.
+    let invite = q.get('invite') || readSavedInvite()
+    if (q.get('invite')) {
+      saveInvite(invite)
+      try {
+        const clean = new URL(location.href)
+        clean.searchParams.delete('invite')
+        history.replaceState(null, '', clean)
+      } catch {}
+    }
     function wsUrl() {
       const explicit = q.get('wsUrl')
       let base
@@ -497,7 +511,9 @@
     // Latido: túneles y proxies matan WS inactivos; el pong lo contesta el server.
     function startPing() {
       stopPing()
-      pingTimer = setInterval(() => send({ type: 'ping' }), 30000)
+      // 15 s: el servidor corta a quien calla un ciclo de latido (30 s) y no
+      // está garantizado que el túnel reenvíe los ping/pong del protocolo.
+      pingTimer = setInterval(() => send({ type: 'ping' }), 15000)
     }
     function stopPing() {
       if (pingTimer) { clearInterval(pingTimer); pingTimer = null }
@@ -577,11 +593,7 @@
           if (msg.expiresAt) { accessExpiresAt = msg.expiresAt; renderAccessLeft() }
           if (msg.invite) {
             invite = String(msg.invite)
-            try {
-              const u = new URL(location.href)
-              u.searchParams.set('invite', invite)
-              history.replaceState(null, '', u)
-            } catch {}
+            saveInvite(invite)
           }
           return
         }
