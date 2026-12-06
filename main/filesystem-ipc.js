@@ -5,6 +5,7 @@ const os = require('os')
 const path = require('path')
 const { atomicWriteFileSync } = require('./atomic-writes')
 const { looksRemotePath, pickerStartDir } = require('./dir-helpers')
+const { isAgentExecConfigPath } = require('./path-sandbox')
 
 // Defensa NAS/SMB: paths remotos (/Volumes/..., //host/share, \\host\share)
 // cuelgan main process en statSync/readdirSync/readFileSync síncronos.
@@ -180,6 +181,24 @@ function registerFilesystemIpc({
   safeIpcHandle('file-write', async (event, { path: p, text }) => {
     assertSafeFsPath(p)
     if (typeof text !== 'string') throw new Error('text must be string')
+    // Settings/hooks de los agentes = código que se ejecutará al arrancar uno.
+    // Editarlos desde el visor sigue siendo posible, pero lo confirma un
+    // diálogo NATIVO: un script inyectado en una ventana no puede pulsarlo.
+    if (isAgentExecConfigPath(p)) {
+      const { response } = await dialog.showMessageBox(winFromEvent(event), {
+        type: 'warning',
+        buttons: ['Cancelar', 'Guardar'],
+        defaultId: 0,
+        cancelId: 0,
+        message: 'Vas a modificar configuración que ejecuta código',
+        detail: `Este fichero decide qué ejecutan los agentes al arrancar (hooks, permisos):\n\n${p}\n\nGuarda solo si lo estás editando tú.`
+      })
+      if (response !== 1) {
+        const err = new Error('Escritura cancelada: fichero de configuración de agentes')
+        err.code = 'EAGENT_CONFIG_CANCELLED'
+        throw err
+      }
+    }
     atomicWriteFileSync(p, text, 'utf-8')
     markGraphCacheDirtyByPath(p)
     event.sender.send('graph:file-active', p)

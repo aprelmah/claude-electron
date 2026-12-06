@@ -44,4 +44,23 @@ function isValidSessionId(id) {
   return typeof id === 'string' && UUID_RE.test(id)
 }
 
-module.exports = { isPathSafe, isValidSessionId, DENY_ROOTS }
+// Ficheros cuya escritura equivale a ejecutar código cuando arranque un agente:
+// settings de claude (hooks, permisos) y sus hooks —en el home o en cualquier
+// proyecto— y la config de codex (comando notify). Se comparan en minúsculas:
+// APFS no distingue mayúsculas y ".Claude/Settings.json" es el mismo fichero.
+function isAgentExecConfigPath(p) {
+  const resolved = resolveSafe(p)
+  if (!resolved) return false
+  const parts = resolved.toLowerCase().split(path.sep)
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (parts[i] === '.claude') {
+      const next = parts[i + 1]
+      if (next === 'hooks') return true
+      if (i + 2 === parts.length && /^settings(\..*)?\.json$/.test(next)) return true
+    }
+    if (parts[i] === '.codex' && i + 2 === parts.length && parts[i + 1] === 'config.toml') return true
+  }
+  return false
+}
+
+module.exports = { isPathSafe, isValidSessionId, isAgentExecConfigPath, DENY_ROOTS }
