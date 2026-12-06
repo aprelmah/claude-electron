@@ -83,3 +83,4 @@ Una línea por ficha: qué es y cuándo leerla. Toda ficha nueva se registra aqu
 - `decisions/kb_fichas_ejemplo_turbo_2026_08_02.md` — ⚠️ 3 fichas de ejemplo (Turbo Energy) sembradas en la KB real sin validar por Luismi.
 - `decisions/kill_switch_whatsapp_2026_08_02.md` — cuál es el kill switch del bot de WhatsApp y dónde vive.
 - `decisions/telegram_proyecto_manda_2026_08_04.md` — el proyecto elegido en Telegram manda sobre lo abierto en el Mac.
+- `decisions/sandbox_cliente_invitado_pendiente_2026_12_06.md` — ⚠️ PENDIENTE: el `!cmd` del cliente invitado lee todo el Mac (medido); cerrarlo exige Seatbelt.
