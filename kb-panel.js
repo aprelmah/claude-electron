@@ -53,10 +53,23 @@
   const btnFichaEditorCancel = document.getElementById('kb-ficha-editor-cancel')
 
   let activeTab = 'chat'
+  // Proyecto de lo que muestran las listas. Se VACÍA al cambiar de proyecto:
+  // antes solo se fijaba al entrar en Casos/Fichas y "Aplicar a sesión",
+  // activar/desactivar, destilar o guardar seguían operando sobre el proyecto
+  // ANTERIOR (hasta inyectar sus fichas en otra ventana con "✓ Aplicado").
   let currentCwd = ''
+  let tabSeq = 0
   let kbBusy = false
   let currentCaseId = null
+  // Cada editor recuerda el proyecto de lo que edita: si el proyecto cambia
+  // con un borrador abierto y Luismi decide conservarlo, se guarda donde
+  // nació, no en el proyecto nuevo.
+  let caseEditorCwd = ''
+  let caseBaseline = null // { title, body } al abrir; null = editor cerrado
   let currentFichaRelPath = null
+  let fichaEditorCwd = ''
+  let fichaBaseline = null // texto leído; null = cerrado o lectura fallida
+  let fichaOpenSeq = 0
   let stopProgress = null
 
   function fmtSize(bytes) {
@@ -81,6 +94,10 @@
     viewChat.classList.toggle('hidden', tab !== 'chat')
     viewCasos.classList.toggle('hidden', tab !== 'casos')
     viewFichas.classList.toggle('hidden', tab !== 'fichas')
+    const seq = ++tabSeq
+    // Con la pestaña oculta no se sigue grabando (micro abierto sin botón a la
+    // vista). Lo ya grabado se transcribe igual y entra en el borrador.
+    if (tab !== 'casos') stopCaseDictation()
 
     if (tab === 'chat') {
       if (typeof scheduleTerminalRefit === 'function') scheduleTerminalRefit()
@@ -88,17 +105,45 @@
     }
 
     const cwd = await resolveActiveCwd()
+    // Otro cambio de pestaña o de proyecto llegó mientras resolvíamos: manda el último.
+    if (seq !== tabSeq) return
     currentCwd = cwd
     paneProject.textContent = cwd ? (cwd.split('/').pop() || cwd) : ''
     paneProject.title = cwd
 
+    // Un borrador con cambios sobrevive a ir y volver de Chat: antes se cerraba
+    // al volver y lo escrito se perdía sin avisar. Sin cambios, se cierra como siempre.
     if (tab === 'casos') {
-      closeCaseEditor()
+      if (!keepDraft(isCaseDirty(), caseEditorCwd, cwd, 'el caso')) closeCaseEditor()
       await refreshCasos()
     } else if (tab === 'fichas') {
-      closeFichaEditor()
+      if (!keepDraft(isFichaDirty(), fichaEditorCwd, cwd, 'la ficha')) closeFichaEditor()
       await refreshFichas()
     }
+  }
+
+  // Al (re)entrar en la pestaña: borrador del MISMO proyecto → se conserva.
+  // De OTRO proyecto (cambió con el editor abierto) → decide Luismi; si lo
+  // conserva, se guardará en el proyecto donde nació (editorCwd).
+  function keepDraft(dirty, editorCwd, cwd, what) {
+    if (!dirty) return false
+    if (editorCwd === cwd) return true
+    const from = editorCwd.split('/').pop() || editorCwd
+    return !confirm(`Has cambiado de proyecto y ${what} que editabas (de «${from}») tiene cambios sin guardar.\n\nAceptar: descartarlos.\nCancelar: seguir editando (se guardará en «${from}»).`)
+  }
+
+  // Antes de pisar un editor con otro contenido (otro caso, otra ficha, "Nueva").
+  function confirmDiscard(dirty, what) {
+    return !dirty || confirm(`${what} tiene cambios sin guardar. ¿Descartarlos?`)
+  }
+
+  function isCaseDirty() {
+    return caseBaseline !== null &&
+      (caseTitleInput.value !== caseBaseline.title || caseBodyInput.value !== caseBaseline.body)
+  }
+
+  function isFichaDirty() {
+    return currentFichaRelPath !== null && fichaBaseline !== null && fichaEditorText.value !== fichaBaseline
   }
 
   tabBtnChat.addEventListener('click', () => setActiveTab('chat'))
@@ -130,7 +175,13 @@
     applyKbVisibility(ev?.detail?.enabled).catch(() => {})
   })
   window.addEventListener('poweragent:project-cwd-changed', () => {
-    applyKbVisibility().catch(() => {})
+    // Lo listado era del proyecto anterior: nada debe operar ya sobre él. Si
+    // estás en Casos/Fichas se recarga contra el nuevo (el cwd sale del
+    // proyecto del picker vía resolveActiveCwd, jamás de ptyCwd()).
+    currentCwd = ''
+    applyKbVisibility()
+      .then(() => { if (activeTab !== 'chat') return setActiveTab(activeTab) })
+      .catch(() => {})
   })
   window.__applyKbVisibility = applyKbVisibility
   setTimeout(() => { applyKbVisibility().catch(() => {}) }, 1200)
@@ -171,13 +222,36 @@
     if (!btn || !targetEl) return { stop() {} }
     btn.dataset.baseTitle = btn.title
     let mediaRecorder = null
-    let chunks = []
-    let recording = false
+    // 'idle' | 'starting' | 'recording'. 'starting' existe porque getUserMedia
+    // tarda (la primera vez espera al permiso de macOS): antes se marcaba
+    // "grabando" DESPUÉS del await, un doble clic abría dos streams y el
+    // primero quedaba huérfano con el indicador de micro encendido.
+    let state = 'idle'
+    let startSeq = 0
 
     async function start() {
+      if (state !== 'idle') return
+      state = 'starting'
+      const seq = ++startSeq
+      let stream
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-        chunks = []
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      } catch (err) {
+        if (seq !== startSeq) return
+        state = 'idle'
+        flashMicError(btn, `Sin micro: ${err.message || err}`)
+        return
+      }
+      // Cancelado mientras se concedía el micro (editor cerrado, pestaña
+      // cambiada): el stream llega igual y hay que soltarlo.
+      if (seq !== startSeq) {
+        stream.getTracks().forEach((t) => t.stop())
+        return
+      }
+      try {
+        // Trozos por grabación: el onstop de la anterior es asíncrono y no
+        // debe leer los de la siguiente.
+        const chunks = []
         mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' })
         mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data) }
         mediaRecorder.onstop = async () => {
@@ -196,33 +270,50 @@
           }
         }
         mediaRecorder.start()
-        recording = true
+        state = 'recording'
         btn.classList.add('recording')
         btn.setAttribute('aria-pressed', 'true')
       } catch (err) {
+        stream.getTracks().forEach((t) => t.stop())
+        mediaRecorder = null
+        state = 'idle'
         flashMicError(btn, `Sin micro: ${err.message || err}`)
       }
     }
 
     function stop() {
-      if (!recording) return
-      recording = false
+      if (state === 'starting') { state = 'idle'; startSeq++; return }
+      if (state !== 'recording') return
+      state = 'idle'
       btn.classList.remove('recording')
       btn.setAttribute('aria-pressed', 'false')
-      if (mediaRecorder) mediaRecorder.stop()
+      if (mediaRecorder) { mediaRecorder.stop(); mediaRecorder = null }
     }
 
-    btn.addEventListener('click', () => { recording ? stop() : start() })
+    // Mientras arranca se ignoran los clics; cancelar sigue siendo posible
+    // por stop() (cerrar el editor o salir de la pestaña).
+    btn.addEventListener('click', () => {
+      if (state === 'starting') return
+      state === 'recording' ? stop() : start()
+    })
     return { stop }
   }
 
   const caseTitleDictation = attachDictationButton(caseTitleMicBtn, caseTitleInput)
   const caseBodyDictation = attachDictationButton(caseBodyMicBtn, caseBodyInput)
 
-  function openCaseEditor(entry) {
+  function stopCaseDictation() {
+    caseTitleDictation.stop()
+    caseBodyDictation.stop()
+  }
+
+  function openCaseEditor(entry, cwd) {
+    if (!confirmDiscard(isCaseDirty(), 'El caso abierto')) return
     currentCaseId = entry ? entry.num : null
+    caseEditorCwd = cwd
     caseTitleInput.value = entry ? entry.title : ''
     caseBodyInput.value = entry ? entry.body : ''
+    caseBaseline = { title: caseTitleInput.value, body: caseBodyInput.value }
     btnCaseDelete.classList.toggle('hidden', !entry)
     showCasoEditorView()
     caseTitleInput.focus()
@@ -230,8 +321,9 @@
 
   function closeCaseEditor() {
     currentCaseId = null
-    caseTitleDictation.stop()
-    caseBodyDictation.stop()
+    caseEditorCwd = ''
+    caseBaseline = null
+    stopCaseDictation()
     showCasoEmpty()
   }
 
@@ -239,11 +331,12 @@
     const title = caseTitleInput.value.trim()
     const body = caseBodyInput.value.trim()
     if (!title || !body) { alert('Título y resolución son obligatorios'); return }
+    const cwd = caseEditorCwd
     btnCaseSave.disabled = true
     try {
       const res = currentCaseId
-        ? await window.api.kb.updateShortcut(currentCwd, currentCaseId, { title, body })
-        : await window.api.kb.addShortcut(currentCwd, { title, body, related: [] })
+        ? await window.api.kb.updateShortcut(cwd, currentCaseId, { title, body })
+        : await window.api.kb.addShortcut(cwd, { title, body, related: [] })
       if (!reportKbResult(res)) return
       closeCaseEditor()
       await refreshCasos()
@@ -255,13 +348,13 @@
   async function deleteCaseEditor() {
     if (currentCaseId == null) return
     if (!confirm(`¿Borrar el caso ${currentCaseId}?`)) return
-    const res = await window.api.kb.deleteShortcut(currentCwd, currentCaseId)
+    const res = await window.api.kb.deleteShortcut(caseEditorCwd, currentCaseId)
     if (!reportKbResult(res)) return
     closeCaseEditor()
     await refreshCasos()
   }
 
-  btnNewCaso.addEventListener('click', () => openCaseEditor(null))
+  btnNewCaso.addEventListener('click', () => openCaseEditor(null, currentCwd))
   btnCaseSave.addEventListener('click', () => saveCaseEditor())
   btnCaseDelete.addEventListener('click', () => deleteCaseEditor())
   btnCaseCancel.addEventListener('click', () => closeCaseEditor())
@@ -272,8 +365,11 @@
   }
 
   async function refreshCasos() {
-    if (!currentCwd) return
-    const data = await window.api.kb.list(currentCwd)
+    const cwd = currentCwd
+    if (!cwd) return
+    const data = await window.api.kb.list(cwd)
+    // El proyecto cambió mientras se listaba: esta respuesta ya no es la buena.
+    if (cwd !== currentCwd) return
     casosList.innerHTML = ''
     if (!data.ok) {
       // escapeHtml es el global de renderer.js (misma página, ámbito compartido)
@@ -298,7 +394,7 @@
       preview.textContent = previewOf(entry.body)
       main.append(title, preview)
       row.appendChild(main)
-      row.addEventListener('click', () => openCaseEditor(entry))
+      row.addEventListener('click', () => openCaseEditor(entry, cwd))
       casosList.appendChild(row)
     }
   }
@@ -315,27 +411,50 @@
     fichaEditorView.classList.remove('hidden')
   }
 
-  async function openFichaEditor(relPath) {
+  async function openFichaEditor(relPath, cwd) {
+    if (!confirmDiscard(isFichaDirty(), 'La ficha abierta')) return
+    const seq = ++fichaOpenSeq
     currentFichaRelPath = relPath
+    fichaEditorCwd = cwd
+    fichaBaseline = null
     fichaEditorLabel.textContent = relPath
     fichaEditorText.value = 'Cargando…'
     fichaEditorText.disabled = true
+    btnFichaEditorSave.disabled = true
     showFichaEditorView()
-    const raw = await window.api.kb.readFicha(currentCwd, relPath)
-    fichaEditorText.value = raw.ok ? raw.text : ''
+    let raw
+    try {
+      raw = await window.api.kb.readFicha(cwd, relPath)
+    } catch (err) {
+      raw = { ok: false, error: err?.message || String(err) }
+    }
+    // Se abrió otra ficha (o se cerró) mientras se leía esta.
+    if (seq !== fichaOpenSeq) return
+    if (!raw || !raw.ok) {
+      // Antes se abría vacío y habilitado: Guardar dejaba la ficha en blanco.
+      fichaEditorText.value = `No se pudo leer la ficha: ${raw?.error || 'error desconocido'}`
+      return
+    }
+    fichaEditorText.value = raw.text
+    fichaBaseline = raw.text
     fichaEditorText.disabled = false
+    btnFichaEditorSave.disabled = false
   }
 
   function closeFichaEditor() {
+    fichaOpenSeq++
     currentFichaRelPath = null
+    fichaEditorCwd = ''
+    fichaBaseline = null
     showFichaEmpty()
   }
 
   async function saveFichaEditor() {
-    if (!currentFichaRelPath) return
+    // Sin lectura buena no hay nada que guardar (ver openFichaEditor).
+    if (!currentFichaRelPath || fichaBaseline === null) return
     btnFichaEditorSave.disabled = true
     try {
-      const res = await window.api.kb.writeFicha(currentCwd, currentFichaRelPath, fichaEditorText.value)
+      const res = await window.api.kb.writeFicha(fichaEditorCwd, currentFichaRelPath, fichaEditorText.value)
       if (!reportKbResult(res)) return
       closeFichaEditor()
       await refreshFichas()
@@ -348,8 +467,10 @@
   btnFichaEditorCancel.addEventListener('click', () => closeFichaEditor())
 
   async function refreshFichas() {
-    if (!currentCwd) return
-    const data = await window.api.kb.list(currentCwd)
+    const cwd = currentCwd
+    if (!cwd) return
+    const data = await window.api.kb.list(cwd)
+    if (cwd !== currentCwd) return
     fichasList.innerHTML = ''
     if (!data.ok) {
       fichasList.innerHTML = `<div class="kb-list-empty">${escapeHtml(data.error)}</div>`
@@ -369,7 +490,8 @@
       check.title = ficha.active ? 'Desactivar' : 'Activar'
       check.addEventListener('change', async () => {
         check.disabled = true
-        const res = await window.api.kb.toggle(currentCwd, ficha.relPath, check.checked)
+        // Cada fila actúa sobre el proyecto del que se listó.
+        const res = await window.api.kb.toggle(cwd, ficha.relPath, check.checked)
         if (!reportKbResult(res)) { await refreshFichas(); return }
         check.disabled = false
       })
@@ -377,7 +499,7 @@
       name.className = 'kb-ficha-name'
       name.textContent = ficha.name + (ficha.missing ? ' (falta el fichero)' : '')
       name.title = ficha.relPath
-      name.addEventListener('dblclick', () => openFichaEditor(ficha.relPath))
+      name.addEventListener('dblclick', () => openFichaEditor(ficha.relPath, cwd))
       const meta = document.createElement('span')
       meta.className = 'kb-ficha-meta'
       meta.textContent = fmtSize(ficha.size)
@@ -388,7 +510,7 @@
       del.addEventListener('click', async (e) => {
         e.stopPropagation()
         if (!confirm(`¿Quitar «${ficha.name}»?`)) return
-        reportKbResult(await window.api.kb.remove(currentCwd, ficha.relPath, true))
+        reportKbResult(await window.api.kb.remove(cwd, ficha.relPath, true))
         refreshFichas()
       })
       row.append(check, name, meta, del)
@@ -409,13 +531,16 @@
     input.click()
   }
 
+  // El cwd se fija al empezar: si el proyecto cambia a mitad, el fichero
+  // añadido y su destilado acaban en el MISMO proyecto.
   async function addAndDistillFile(filePath) {
-    const added = await window.api.kb.addFile(currentCwd, filePath)
+    const cwd = currentCwd
+    const added = await window.api.kb.addFile(cwd, filePath)
     if (!added.ok) { alert(added.error); return }
-    await runDistill({ kind: 'file', relPath: added.relPath })
+    await runDistill(cwd, { kind: 'file', relPath: added.relPath })
   }
 
-  async function runDistill(source) {
+  async function runDistill(cwd, source) {
     kbBusy = true
     fichaDrop.classList.add('dragover')
     if (stopProgress) { stopProgress(); stopProgress = null }
@@ -423,7 +548,7 @@
       fichaDrop.textContent = `⏳ ${stage}${detail ? ' — ' + detail : ''}`
     })
     try {
-      const res = await window.api.kb.distill(currentCwd, source)
+      const res = await window.api.kb.distill(cwd, source)
       reportKbResult(res)
     } finally {
       if (stopProgress) { stopProgress(); stopProgress = null }
@@ -435,7 +560,8 @@
   }
 
   btnNewFicha.addEventListener('click', () => {
-    showFichaEmpty()
+    if (!confirmDiscard(isFichaDirty(), 'La ficha abierta')) return
+    closeFichaEditor()
     fichaUrlInput.scrollIntoView({ block: 'nearest' })
     fichaUrlInput.focus()
   })
@@ -456,13 +582,15 @@
     if (e.key !== 'Enter' || kbBusy || !fichaUrlInput.value.trim()) return
     const url = fichaUrlInput.value.trim()
     fichaUrlInput.value = ''
-    await runDistill({ kind: 'url', url })
+    await runDistill(currentCwd, { kind: 'url', url })
   })
 
   // --- Aplicar a sesión ------------------------------------------------------
 
   btnApplySession.addEventListener('click', async () => {
-    const cwd = currentCwd || await resolveActiveCwd()
+    // Siempre el proyecto ACTIVO ahora, no el último que se listó: aplicar
+    // las fichas de otro proyecto a esta sesión es el fallo que se cerró.
+    const cwd = await resolveActiveCwd()
     if (!cwd) return
     const data = await window.api.kb.list(cwd)
     const relPaths = data.ok ? data.fichas.filter((f) => f.active).map((f) => f.relPath) : []
