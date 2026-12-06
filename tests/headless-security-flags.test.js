@@ -22,10 +22,12 @@ async function captureArgs(cli, options = {}) {
 }
 
 test('headless seguro es el default para Claude y Codex', async () => {
+  // El prompt va el último tras `--` (headless-prompt-dash.test.js); los flags
+  // de seguridad quedan justo antes.
   const claude = await captureArgs('claude')
-  assert.deepEqual(claude.slice(-2), ['--permission-mode', 'acceptEdits'])
+  assert.deepEqual(claude.slice(-4), ['--permission-mode', 'acceptEdits', '--', 'test'])
   const codex = await captureArgs('codex')
-  assert.deepEqual(codex.slice(3, 7), ['--sandbox', 'workspace-write', '--approve-for-me', 'test'])
+  assert.deepEqual(codex.slice(3, 8), ['--sandbox', 'workspace-write', '--approve-for-me', '--', 'test'])
 })
 
 test('trusted solo aparece cuando el caller lo pide explícitamente', async () => {

@@ -3685,6 +3685,9 @@ function resolveSessionIdForRelay(session) {
 
 const { runClaudeHeadless, runCodexHeadless } = createHeadlessRunners({
   cliMeta,
+  // Suelo de --model para quien llama sin modelo (delegaciones, kb, generador
+  // de automatizaciones): sin él reaparece el gate de contexto 1M.
+  getDefaultModel: getClaudeModel,
   buildRuntimeEnv,
   commandExists,
   buildFdLimitCommand,
@@ -3874,6 +3877,11 @@ app.whenReady().then(async () => {
       runClaudeHeadless,
       runCodexHeadless,
       appConfig,
+      // Config VIVA: saveAppConfig reasigna appConfig y el objeto de arriba se
+      // quedaba congelado en el del arranque (lo cambiado en Configuración o con
+      // /modelo no llegaba a las tareas). Suelo de --model: gate 1M.
+      getConfig: () => appConfig,
+      getDefaultModel: getClaudeModel,
       userDataDir: app.getPath('userData')
     })
     tasksInbox = createInbox({ userDataDir: app.getPath('userData') })
