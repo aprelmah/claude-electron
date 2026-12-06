@@ -371,3 +371,146 @@ describe('telegram-hidden-pty-pool: show/close/stats', () => {
     assert.strictEqual(h.pool.getStats().count, 0, 'sin touch nuevo, sweep evicta')
   })
 })
+
+// Carrera: openWindow es async (y en main hay un await antes de registrar la
+// ventana). Dos mensajes seguidos del mismo chat entraban los dos sin ver
+// entry, abrían DOS ventanas con claude vivo y el pool solo recordaba una: la
+// otra quedaba huérfana, fuera del alcance del TTL y de destroy().
+describe('telegram-hidden-pty-pool: concurrencia', () => {
+  function deferred() {
+    let resolve
+    const promise = new Promise((r) => { resolve = r })
+    return { promise, resolve }
+  }
+
+  // Ventanas vivas (closeWindow las saca de states) que el pool no conoce: las
+  // huérfanas, que ni el TTL ni destroy() van a cerrar jamás.
+  function orphans(h) {
+    const inPool = new Set(h.pool.getStats().byChat.map((e) => e.wcId))
+    return [...h.states.keys()].filter((wcId) => !inPool.has(wcId))
+  }
+
+  test('dos ensure concurrentes del mismo chat abren UNA ventana y la comparten', async () => {
+    const h = makeHarness()
+    const [a, b] = await Promise.all([
+      h.pool.ensureHiddenPtyForChat({ chatId: '1', sessionId: 'sid-1', cli: 'claude' }),
+      h.pool.ensureHiddenPtyForChat({ chatId: '1', sessionId: 'sid-1', cli: 'claude' })
+    ])
+    assert.strictEqual(a.ok, true)
+    assert.strictEqual(b.ok, true)
+    assert.strictEqual(b.wcId, a.wcId, 'la segunda reutiliza la ventana de la primera')
+    assert.strictEqual(b.reused, true)
+    assert.strictEqual(h.events.filter((e) => e.type === 'openWindow').length, 1)
+    assert.strictEqual(h.ptyStarts.length, 1)
+    assert.deepStrictEqual(orphans(h), [])
+  })
+
+  test('la segunda espera a la primera aunque openWindow tarde', async () => {
+    const gate = deferred()
+    let opened = 0
+    let nextId = 500
+    const h = makeHarness({
+      openWindow: async () => {
+        opened++
+        await gate.promise
+        const wcId = nextId++
+        const win = makeFakeWin(wcId)
+        h.wins.set(wcId, win)
+        h.states.set(wcId, { wcId, win, pty: null })
+        return win
+      }
+    })
+    const pa = h.pool.ensureHiddenPtyForChat({ chatId: '1', sessionId: 'sid-1', cli: 'claude' })
+    const pb = h.pool.ensureHiddenPtyForChat({ chatId: '1', sessionId: 'sid-1', cli: 'claude' })
+    await new Promise((r) => setImmediate(r))
+    assert.strictEqual(opened, 1, 'la segunda no abre mientras la primera está en vuelo')
+    gate.resolve()
+    const [a, b] = await Promise.all([pa, pb])
+    assert.strictEqual(b.wcId, a.wcId)
+    assert.strictEqual(opened, 1)
+    assert.strictEqual(h.ptyStarts.length, 1)
+  })
+
+  test('concurrentes con sesiones distintas: gana la última y la primera se cierra', async () => {
+    const h = makeHarness()
+    const [a, b] = await Promise.all([
+      h.pool.ensureHiddenPtyForChat({ chatId: '1', sessionId: 'sid-old', cli: 'claude' }),
+      h.pool.ensureHiddenPtyForChat({ chatId: '1', sessionId: 'sid-new', cli: 'claude' })
+    ])
+    assert.strictEqual(a.ok, true)
+    assert.strictEqual(b.ok, true)
+    assert.notStrictEqual(b.wcId, a.wcId)
+    assert.strictEqual(h.pool.getHiddenPtyForChat('1').sessionId, 'sid-new')
+    assert.ok(h.closes.some((c) => c.wcId === a.wcId && c.reason === 'replace'))
+    assert.deepStrictEqual(orphans(h), [])
+  })
+
+  test('destroy() tras dos ensure concurrentes cierra todas las ventanas', async () => {
+    const h = makeHarness()
+    await Promise.all([
+      h.pool.ensureHiddenPtyForChat({ chatId: '1', sessionId: 'sid-1', cli: 'claude' }),
+      h.pool.ensureHiddenPtyForChat({ chatId: '1', sessionId: 'sid-1', cli: 'claude' })
+    ])
+    h.pool.destroy('test')
+    const opened = h.events.filter((e) => e.type === 'openWindow').length
+    assert.strictEqual(h.closes.length, opened, 'toda ventana abierta acaba cerrada')
+    assert.strictEqual(h.states.size, 0)
+  })
+
+  test('destroy() mientras openWindow está en vuelo: la ventana que llega se cierra y no arranca PTY', async () => {
+    const gate = deferred()
+    let nextId = 700
+    const h = makeHarness({
+      openWindow: async () => {
+        await gate.promise
+        const wcId = nextId++
+        const win = makeFakeWin(wcId)
+        h.wins.set(wcId, win)
+        h.states.set(wcId, { wcId, win, pty: null })
+        return win
+      }
+    })
+    const p = h.pool.ensureHiddenPtyForChat({ chatId: '1', sessionId: 'sid-1', cli: 'claude' })
+    await new Promise((r) => setImmediate(r))
+    h.pool.destroy('test')
+    gate.resolve()
+    const res = await p
+    assert.strictEqual(res.ok, false)
+    assert.match(res.error, /pool-destroyed/)
+    assert.strictEqual(h.ptyStarts.length, 0)
+    assert.deepStrictEqual(h.closes.map((c) => c.wcId), [700])
+    assert.strictEqual(h.pool.getStats().count, 0)
+  })
+
+  test('chats distintos en paralelo no superan maxSize', async () => {
+    const h = makeHarness({ maxSize: 2 })
+    await Promise.all(['A', 'B', 'C'].map((chatId) =>
+      h.pool.ensureHiddenPtyForChat({ chatId, sessionId: `sid-${chatId}`, cli: 'claude' })))
+    assert.strictEqual(h.pool.getStats().count, 2)
+    assert.strictEqual(h.closes.filter((c) => c.reason === 'lru').length, 1)
+    assert.deepStrictEqual(orphans(h), [])
+  })
+
+  test('un ensure que falla no bloquea al siguiente del mismo chat', async () => {
+    let calls = 0
+    let nextId = 900
+    const h = makeHarness({
+      openWindow: async () => {
+        calls++
+        if (calls === 1) throw new Error('boom')
+        const wcId = nextId++
+        const win = makeFakeWin(wcId)
+        h.wins.set(wcId, win)
+        h.states.set(wcId, { wcId, win, pty: null })
+        return win
+      }
+    })
+    const [a, b] = await Promise.all([
+      h.pool.ensureHiddenPtyForChat({ chatId: '1', sessionId: 'sid-1', cli: 'claude' }),
+      h.pool.ensureHiddenPtyForChat({ chatId: '1', sessionId: 'sid-1', cli: 'claude' })
+    ])
+    assert.strictEqual(a.ok, false)
+    assert.strictEqual(b.ok, true)
+    assert.strictEqual(b.reused, false)
+  })
+})

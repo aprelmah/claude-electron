@@ -81,7 +81,30 @@ function createTelegramHiddenPtyPool({
     if (oldestKey) _closeEntry(oldestKey, 'lru')
   }
 
-  async function ensureHiddenPtyForChat({ chatId, sessionId, cli, cwd, taskName } = {}) {
+  // chatKey → promesa del ensure en vuelo. openWindow es async (y en main hay
+  // un await antes de registrar la ventana): dos mensajes seguidos del mismo
+  // chat entraban los dos sin ver entry, abrían DOS ventanas con claude vivo y
+  // el pool solo recordaba la última — la otra quedaba huérfana, fuera del
+  // alcance del TTL y de destroy(). Se encadenan por chat: la segunda espera a
+  // la primera y, si pide la misma sesión, reutiliza su ventana.
+  const inflightByChat = new Map()
+
+  function ensureHiddenPtyForChat(opts) {
+    const args = opts || {}
+    if (destroyed) return Promise.resolve({ ok: false, error: 'pool-destroyed' })
+    const key = normalizeChatKey(args.chatId)
+    if (!key) return Promise.resolve({ ok: false, error: 'chatId-invalido' })
+    const prev = inflightByChat.get(key)
+    const run = prev
+      ? prev.catch(() => {}).then(() => _ensureNow(args))
+      : _ensureNow(args)
+    inflightByChat.set(key, run)
+    const settle = () => { if (inflightByChat.get(key) === run) inflightByChat.delete(key) }
+    run.then(settle, settle)
+    return run
+  }
+
+  async function _ensureNow({ chatId, sessionId, cli, cwd, taskName } = {}) {
     if (destroyed) return { ok: false, error: 'pool-destroyed' }
     const key = normalizeChatKey(chatId)
     if (!key) return { ok: false, error: 'chatId-invalido' }
@@ -123,8 +146,14 @@ function createTelegramHiddenPtyPool({
     if (wcId == null) {
       return { ok: false, error: 'ventana sin webContents id' }
     }
+    // destroy() pudo llegar mientras se abría: ya no queda nadie que la cierre
+    // después, así que se cierra aquí, antes de arrancarle el PTY.
+    if (destroyed) {
+      try { closeWindow?.(wcId, 'pool-destroyed') } catch {}
+      return { ok: false, error: 'pool-destroyed' }
+    }
 
-    const state = typeof getTaskState === 'function' ? getTaskState(wcId) : null
+    const state =typeof getTaskState === 'function' ? getTaskState(wcId) : null
     if (!state) {
       trace('no-task-state', { chatId: key, wcId })
       try { closeWindow?.(wcId, 'no-task-state') } catch {}
@@ -144,6 +173,10 @@ function createTelegramHiddenPtyPool({
         trace('bind-relay-error', { chatId: key, wcId, error: err?.message || String(err) })
       }
     }
+
+    // El hueco se miró antes del await; chats distintos abriendo a la vez lo
+    // vieron libre todos y el pool pasaba de MAX. Se vuelve a mirar al entrar.
+    _evictLruIfNeeded()
 
     const entry = {
       wcId,
