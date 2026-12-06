@@ -83,6 +83,7 @@ const { writePromptThenEnter } = require('./main/pty-prompt-write')
 const { createVoiceNoteMaker } = require('./main/voice-note')
 const { createVoiceTurnWatcher } = require('./main/voice-turn-watcher')
 const { createVoiceSendTarget, pickForkedSessionId, voiceTurnLockActive } = require('./main/voice-send-target')
+const { ensureWorkspaceOnce } = require('./main/session-workspace-gate')
 const { createTaskSessionForkWatch } = require('./main/task-session-fork-watch')
 const { createVoiceSession } = require('./main/voice-session')
 const { speakableFromMarkdown, chunkSpeakableFromMarkdown } = require('./main/voice-speakable')
@@ -2002,16 +2003,14 @@ async function ensureSessionWorkspace(session, cwd) {
   if (!sessionGit) return
   const realCwd = resolveExistingDir(cwd) || resolveExistingDir(session.cwd)
   if (!realCwd) return
-  if (session.gitWorkspace) {
-    if (session.gitWorkspace.realCwd === realCwd) return       // restart/hot-switch: reusar worktree
-    finalizeWorkspaceForSession(session)                        // cambio de proyecto en la misma ventana
-  }
-  try {
-    session.gitWorkspace = await sessionGit.prepareSessionWorkspace({ realCwd })
-  } catch (err) {
-    console.warn('[session-git] prepare:', err?.message || err)
-    session.gitWorkspace = null
-  }
+  // UN worktree por ventana aunque lleguen dos peticiones a la vez (doble clic
+  // en el picker): ver main/session-workspace-gate.js. Reusa el worktree en
+  // restart/hot-switch y finaliza el anterior al cambiar de proyecto.
+  return ensureWorkspaceOnce(session, realCwd, {
+    prepare: (opts) => sessionGit.prepareSessionWorkspace(opts),
+    finalize: (s) => finalizeWorkspaceForSession(s),
+    warn: (err) => console.warn('[session-git] prepare:', err?.message || err)
+  })
 }
 
 function finalizeWorkspaceForSession(session) {
