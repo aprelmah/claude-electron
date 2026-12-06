@@ -71,6 +71,14 @@ function createLanSessionInvites(options = {}) {
     : (size) => crypto.randomBytes(size)
   const entries = new Map()
 
+  // Una caducada solo se borraba si alguien la volvía a consultar: el QR del
+  // espejo emite una cada 75 s y las que nadie escaneó se quedaban para siempre.
+  function purgeExpired(currentTime) {
+    for (const [key, entry] of entries) {
+      if (entry.expiresAt <= currentTime || entry.uses >= entry.maxUses) entries.delete(key)
+    }
+  }
+
   function create({ cwd, sessionId, cli, label, ttlMs, maxUses, mode, mirrorId, renewal } = {}) {
     const normalizedMode = normalizeMode(mode)
     const normalizedCwd = normalizeCwd(cwd)
@@ -87,6 +95,8 @@ function createLanSessionInvites(options = {}) {
     // Solo el servidor crea renewals (nunca la superficie pública), y solo en
     // espejo: es lo único que puede rebasar el techo de 30 min.
     const isRenewal = normalizedMode === 'mirror' && renewal === true
+
+    purgeExpired(Number(now()) || Date.now())
 
     let token = ''
     do {

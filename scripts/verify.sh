@@ -184,7 +184,7 @@ elif [ ! -d node_modules ]; then
   warn "tests" "sin node_modules (¿worktree de sesión?) — no se corre la suite"
 else
   TEST_LOG="$(mktemp -t verify-tests)"
-  node --test --test-reporter=spec tests/*.test.js >"$TEST_LOG" 2>&1
+  bash scripts/run-tests.sh --test-reporter=spec >"$TEST_LOG" 2>&1
   TEST_RC=$?
   # El resumen no-TTY sale como "ℹ pass 1635". Las líneas de cada test acaban en
   # "(1.35ms)", así que solo el resumen termina en dígitos: de ahí el tail -1.
@@ -212,60 +212,57 @@ else
   ASAR_CT="$(stat -f '%m' "$ASAR" 2>/dev/null)"
   ASAR_TS="$(stat -f '%Sm' -t '%Y-%m-%d %H:%M' "$ASAR" 2>/dev/null)"
 
-  # Comparar contra HEAD MIENTE: un commit de solo memoria/docs es posterior al
-  # asar sin que el código haya cambiado. La referencia es el último commit que
-  # toca código EMPAQUETADO ($SPECS va sin comillas a propósito: son N pathspec).
-  CODE_CT="$(git log -1 --format='%ct' -- $SPECS 2>/dev/null)"
-  CODE_DESC="$(git log -1 --format='%h %cd' --date=format:'%Y-%m-%d %H:%M' -- $SPECS 2>/dev/null)"
-
-  if [ -z "${ASAR_CT:-}" ]; then
-    ko "deploy" "$APP sin app.asar legible"
-  elif [ -z "${CODE_CT:-}" ]; then
-    warn "deploy" "asar $ASAR_TS · no se pudo datar el último commit de código"
-  elif [ "$ASAR_CT" -ge "$CODE_CT" ]; then
-    ok "deploy" "asar $ASAR_TS ≥ código $CODE_DESC"
-  else
-    ko "deploy" "asar $ASAR_TS DESFASADO ($(( (CODE_CT - ASAR_CT) / 3600 ))h por detrás de $CODE_DESC)"
-  fi
-
-  # Verificación por CONTENIDO, que es lo que manda el runbook: el timestamp
-  # solo dice cuándo se copió, no qué lleva dentro. Canarios: los dos ficheros
-  # gordos + el fichero empaquetado que cambió en el último commit de código,
-  # que es justo el que se dejaría fuera un deploy rancio.
-  CANARY_LAST="$(git log -1 --name-only --format='' -- $SPECS 2>/dev/null | sed '/^$/d' | head -1)"
-  CANARIES="main.js renderer.js"
-  [ -n "$CANARY_LAST" ] && CANARIES="$CANARIES $CANARY_LAST"
-
+  # El deploy se mide por CONTENIDO, no por reloj. La versión anterior comparaba
+  # la fecha del asar con la del último commit de código y daba KO con el asar
+  # byte-idéntico a HEAD (bastaba desplegar antes de commitear): un KO que se
+  # aprende a ignorar deja de avisar. Ahora se compara TODO lo empaquetado
+  # (los ficheros de $SPECS en HEAD) contra el asar, por hash de blob de git:
+  # dos procesos de git en total, ninguno por fichero.
+  #
   # Se usa la API de Node de @electron/asar, que devuelve el fichero en memoria.
   # La CLI `asar extract-file` NO: extrae al cwd, y el 2026-08-09 eso se llevó
   # por delante el main.js de la raíz. Sin escribir, el pie no tiene dónde
   # dispararse — y el script se queda sin necesidad de limpiar nada.
-  CANARY_OUT="$(node - "$ASAR" $CANARIES <<'NODE' 2>/dev/null
+  if [ -z "${ASAR_CT:-}" ]; then
+    ko "deploy" "$APP sin app.asar legible"
+  else
+    DEPLOY_OUT="$(node - "$ASAR" $SPECS <<'NODE' 2>/dev/null
 const crypto = require('crypto')
 const { execFileSync } = require('child_process')
 let asar
 try { asar = require('@electron/asar') } catch (e) { console.log('SINLIB'); process.exit(0) }
-const [archive, ...files] = process.argv.slice(2)
-const sha = b => crypto.createHash('sha256').update(b).digest('hex')
-for (const f of files) {
-  let a, b
-  try { a = sha(asar.extractFile(archive, f)) } catch (e) { console.log('NOASAR ' + f); continue }
-  try { b = sha(execFileSync('git', ['show', 'HEAD:' + f], { maxBuffer: 1 << 28 })) } catch (e) { console.log('NOGIT ' + f); continue }
-  console.log((a === b ? 'IGUAL ' : 'DISTINTO ') + f)
+const [archive, ...specs] = process.argv.slice(2)
+const git = (args) => execFileSync('git', args, { maxBuffer: 1 << 28 }).toString()
+const wanted = new Set(git(['ls-files', '-z', '--', ...specs]).split('\0').filter(Boolean))
+const headBlob = new Map()
+for (const rec of git(['ls-tree', '-r', '-z', 'HEAD']).split('\0')) {
+  const m = /^\d+ blob ([0-9a-f]+)\t(.+)$/.exec(rec)
+  if (m && wanted.has(m[2])) headBlob.set(m[2], m[1])
 }
+const blobSha = (buf) => crypto.createHash('sha1').update(`blob ${buf.length}\0`).update(buf).digest('hex')
+let same = 0
+const bad = []
+for (const [file, sha] of headBlob) {
+  let buf
+  try { buf = asar.extractFile(archive, file) } catch (e) { bad.push(file + ' (falta)'); continue }
+  if (blobSha(buf) === sha) same += 1
+  else bad.push(file)
+}
+console.log(`TOTAL ${headBlob.size}`)
+console.log(`IGUALES ${same}`)
+for (const f of bad) console.log(`DISTINTO ${f}`)
 NODE
 )"
-
-  if [ "$CANARY_OUT" = "SINLIB" ] || [ -z "$CANARY_OUT" ]; then
-    warn "contenido" "sin @electron/asar: no se pudo verificar el contenido del asar"
-  else
-    C_TOTAL="$(printf '%s\n' "$CANARY_OUT" | sed '/^$/d' | wc -l | tr -d ' ')"
-    C_EQ="$(printf '%s\n' "$CANARY_OUT" | grep -c '^IGUAL ')"
-    C_BAD="$(printf '%s\n' "$CANARY_OUT" | grep -v '^IGUAL ' | sed '/^$/d' | tr '\n' ' ')"
-    if [ "$C_EQ" = "$C_TOTAL" ]; then
-      ok "contenido" "$C_EQ/$C_TOTAL canarios idénticos a HEAD ($(printf '%s' "$CANARIES" | tr ' ' ','))"
+    D_TOTAL="$(printf '%s\n' "$DEPLOY_OUT" | sed -n 's/^TOTAL //p')"
+    D_EQ="$(printf '%s\n' "$DEPLOY_OUT" | sed -n 's/^IGUALES //p')"
+    D_BAD="$(printf '%s\n' "$DEPLOY_OUT" | sed -n 's/^DISTINTO //p')"
+    D_NBAD="$(printf '%s\n' "$D_BAD" | sed '/^$/d' | wc -l | tr -d ' ')"
+    if [ "$DEPLOY_OUT" = "SINLIB" ] || [ -z "${D_TOTAL:-}" ] || [ "${D_TOTAL:-0}" = "0" ]; then
+      warn "deploy" "asar $ASAR_TS · sin @electron/asar o sin ficheros: no se pudo comparar el contenido"
+    elif [ "$D_NBAD" = "0" ]; then
+      ok "deploy" "al día por contenido: $D_EQ/$D_TOTAL ficheros idénticos a HEAD (asar $ASAR_TS)"
     else
-      ko "contenido" "$C_EQ/$C_TOTAL idénticos — $C_BAD"
+      ko "deploy" "$D_NBAD/$D_TOTAL ficheros distintos de HEAD (asar $ASAR_TS): $(printf '%s\n' "$D_BAD" | head -5 | tr '\n' ' ')"
     fi
   fi
 

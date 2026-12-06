@@ -43,12 +43,22 @@ describe('aislamiento del CLI en el bot de WhatsApp', () => {
 
   test('prompt y persona viajan como argumentos, no por stdin ni por shell', () => {
     const p = pairs(args)
-    assert.strictEqual(p.get('-p'), 'hola')
+    assert.ok(args.includes('-p'))
+    assert.deepStrictEqual(args.slice(-2), ['--', 'hola'], 'el texto del cliente va el último, tras --')
     assert.strictEqual(p.get('--system-prompt'), 'persona')
   })
 
-  test('modelo y effort solo se añaden cuando se piden', () => {
-    assert.ok(!args.includes('--model'))
+  test('un mensaje que empieza por «-» no se toma por una opción', () => {
+    const a = buildClaudeArgs({ prompt: '- hola, ¿tenéis precio?', systemPrompt: 'persona' })
+    assert.strictEqual(a[a.length - 2], '--')
+    assert.strictEqual(a[a.length - 1], '- hola, ¿tenéis precio?')
+    assert.strictEqual(a.indexOf('- hola, ¿tenéis precio?'), a.length - 1)
+  })
+
+  // --model SIEMPRE (suelo sonnet): sin él reaparece el gate de contexto 1M.
+  // Antes este test exigía lo contrario y blindaba el bug.
+  test('--model siempre va (suelo sonnet); effort solo cuando se pide', () => {
+    assert.strictEqual(pairs(args).get('--model'), 'sonnet')
     assert.ok(!args.includes('--effort'))
     const full = buildClaudeArgs({ prompt: 'x', systemPrompt: 'y', model: 'haiku', effort: 'low' })
     assert.strictEqual(pairs(full).get('--model'), 'haiku')

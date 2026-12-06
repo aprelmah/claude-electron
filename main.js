@@ -5,7 +5,7 @@ const path = require('path')
 const os = require('os')
 const fs = require('fs')
 const http = require('http')
-const { atomicWriteJsonSync, atomicWriteFileSync, atomicWriteFileAsync } = require('./main/atomic-writes')
+const { atomicWriteJsonSync, atomicWriteFileSync } = require('./main/atomic-writes')
 const { SAFE_CLI, SAFE_TELEGRAM, SAFE_LAN, pick, pickDropped } = require('./main/app-config-allowlists')
 const { decideLanServerAction } = require('./main/lan-server-action')
 const { createLanTunnelManager } = require('./main/lan-tunnel')
@@ -31,7 +31,7 @@ const {
 const { createTranscriber } = require('./main/whisper-transcribe')
 const { normalizeGraphRootPath } = require('./main/graph-builder')
 const { computeProjectGraphAsync } = require('./main/graph-worker-client')
-const { retitleTranscript } = require('./main/retitle-transcript')
+const { appendCustomTitle } = require('./main/session-custom-title')
 const { decideExtractRunner } = require('./main/extract-runner')
 const {
   stripAnsi,
@@ -83,6 +83,9 @@ const { writePromptThenEnter } = require('./main/pty-prompt-write')
 const { createVoiceNoteMaker } = require('./main/voice-note')
 const { createVoiceTurnWatcher } = require('./main/voice-turn-watcher')
 const { createVoiceSendTarget, pickForkedSessionId, voiceTurnLockActive } = require('./main/voice-send-target')
+const { ensureWorkspaceOnce } = require('./main/session-workspace-gate')
+const { decidePtyRestartOnSave } = require('./main/config-save-pty')
+const { resolveSessionFileToDelete } = require('./main/session-delete')
 const { createTaskSessionForkWatch } = require('./main/task-session-fork-watch')
 const { createVoiceSession } = require('./main/voice-session')
 const { speakableFromMarkdown, chunkSpeakableFromMarkdown } = require('./main/voice-speakable')
@@ -90,7 +93,7 @@ const { createViewerSpeech } = require('./main/viewer-speech')
 const voiceRouter = require('./main/voice-router')
 const { registerWindowControlsIpc } = require('./main/window-controls-ipc')
 const {
-  buildLanSessionLegacyRoots,
+  resolveLanAllowedRoots,
   createLanPermissionNormalizer,
   sanitizeLanRequestedModel,
   sanitizeLanRequestedCli,
@@ -144,6 +147,7 @@ const { createExecutor } = require('./scheduler/executor')
 const { createSinks, createInboxSink } = require('./scheduler/sinks')
 const { createPersistence } = require('./scheduler/persistence')
 const { createDelegationManager } = require('./main/delegation-manager')
+const { summarizeRecovery } = require('./main/session-git-recovery-report')
 const { createInbox } = require('./main/tasks-inbox')
 const { createSessionLinks } = require('./main/session-links')
 const cronPresets = require('./scheduler/cron-presets')
@@ -687,7 +691,8 @@ function resolveLanSessionConfig(remoteMeta = {}) {
     : { ...DEFAULT_LAN_ROLE_PERMISSIONS }
   const args = buildLanCliArgs(cli, {
     model: requestedModel,
-    effort: requestedEffort
+    effort: requestedEffort,
+    restricted: hasValidInvite
   })
   if (cli === 'claude' && personaResolved) {
     args.push('--append-system-prompt', personaResolved)
@@ -716,11 +721,11 @@ function resolveLanSessionConfig(remoteMeta = {}) {
     profileId: effectiveProfile?.id || activeProfile?.id || DEFAULT_PROFILE_ID,
     personaResolved,
     personaSource: enterpriseContext.personaSource || (personaResolved ? 'operator-or-profile' : 'none'),
-    allowedRoots: hasValidInvite
-      ? (Array.isArray(enterpriseContext.allowedRoots) && enterpriseContext.allowedRoots.length
-          ? [...enterpriseContext.allowedRoots]
-          : buildLanSessionLegacyRoots(cwd))
-      : (Array.isArray(enterpriseContext.allowedRoots) ? [...enterpriseContext.allowedRoots] : buildLanSessionLegacyRoots(cwd)),
+    allowedRoots: resolveLanAllowedRoots({
+      hasValidInvite,
+      cwd,
+      enterpriseRoots: enterpriseContext.allowedRoots
+    }),
     readOnlyRoots: Array.isArray(enterpriseContext.readOnlyRoots) ? [...enterpriseContext.readOnlyRoots] : [],
     allowedMcpServers,
     permissions,
@@ -883,6 +888,21 @@ function getLanServerStatus() {
 const LAN_MIRROR_BUFFER_MAX = 262144
 const lanMirrorTargets = new Map()
 
+// UN mirrorId por ventana mientras viva. Antes cada QR (uno cada 75 s con la
+// banda abierta) creaba uno nuevo y ninguno se borraba: crecía sin techo en una
+// app que pasa meses abierta. El mirrorId no es una llave —la llave es la
+// invitación—, así que reutilizarlo no abre nada; se olvida al cerrar la ventana.
+function mirrorIdForWindow(wcId) {
+  for (const [id, target] of lanMirrorTargets) if (target === wcId) return id
+  const id = require('crypto').randomBytes(18).toString('base64url')
+  lanMirrorTargets.set(id, wcId)
+  return id
+}
+
+function forgetMirrorIdsForWindow(wcId) {
+  for (const [id, target] of lanMirrorTargets) if (target === wcId) lanMirrorTargets.delete(id)
+}
+
 // Peticiones de snapshot serializado al renderer (id → resolve). El buffer
 // real con scrollback vive en el xterm del Mac, no aquí: el ring de bytes
 // crudos del PTY reproducía repintados sin generar historial en el móvil.
@@ -1024,8 +1044,7 @@ function createLanSessionInvite(event, payload = {}) {
     return { ok: false, error: 'Activa primero el servidor LAN.' }
   }
   if (mode === 'mirror') {
-    const mirrorId = require('crypto').randomBytes(18).toString('base64url')
-    lanMirrorTargets.set(mirrorId, session.wcId)
+    const mirrorId = mirrorIdForWindow(session.wcId)
     try {
       // QR espejo: 1 uso / 90 s — el token no viaja por ningún canal (pantalla
       // → cámara) y quemado al conectar. La reconexión del móvil vive del
@@ -1042,7 +1061,6 @@ function createLanSessionInvite(event, payload = {}) {
       const { buildQrSvgDataUrl } = require('./main/qr-svg')
       return { ...created, mirror: true, qrDataUrl: buildQrSvgDataUrl(created.clientUrl) }
     } catch (err) {
-      lanMirrorTargets.delete(mirrorId)
       return { ok: false, error: err?.message || String(err) }
     }
   }
@@ -1256,7 +1274,6 @@ const {
   claudeProjectSessionsDir,
   listClaudeSessionFilesWithMtime,
   snapshotClaudeSessions,
-  findUpdatedOrNewClaudeSessionId,
   snapshotClaudeSessionMeta,
   findRelayTranscript,
   resolveResumeCwd,
@@ -1301,14 +1318,16 @@ async function relayThroughPty(session, prompt, { onText, signal, mode } = {}) {
   // resumida (--resume) sigue escribiendo en el proyecto original. Ver
   // findRelayTranscript.
   const relayCwds = relayCwdCandidates(session)
-  let transcript = targetCli === 'claude'
-    ? findRelayTranscript({ sessionId: session.claudeSessionId || null, cwds: relayCwds })
+  // Búsquedas EXACTAS: sin sessionId (o sin su fichero) no se coge "el más
+  // reciente" —sería otra conversación si está activa, y antes además se
+  // guardaba en la sesión—. El fichero de este turno se descubre en el poll
+  // por el TEXTO del prompt (detectForkedRelayTranscript) y solo entonces se
+  // aprende el id: verificado, no adivinado.
+  let transcript = targetCli === 'claude' && session.claudeSessionId
+    ? findRelayTranscript({ sessionId: session.claudeSessionId, cwds: relayCwds, exact: true })
     : null
   let baseOffset = transcript?.size || 0
-  const preferredSessionId = targetCli === 'claude'
-    ? (session.claudeSessionId || transcript?.sessionId || null)
-    : null
-  if (targetCli === 'claude' && !session.claudeSessionId && preferredSessionId) session.claudeSessionId = preferredSessionId
+  const preferredSessionId = targetCli === 'claude' ? (session.claudeSessionId || null) : null
 
   session.relayActive = true
 
@@ -1380,7 +1399,8 @@ async function relayThroughPty(session, prompt, { onText, signal, mode } = {}) {
       if (!transcript) {
         const found = findRelayTranscript({
           sessionId: session.claudeSessionId || preferredSessionId,
-          cwds: relayCwds
+          cwds: relayCwds,
+          exact: true
         })
         if (found) {
           transcript = found
@@ -1519,7 +1539,8 @@ async function relayThroughPty(session, prompt, { onText, signal, mode } = {}) {
         try {
           const fresh = findRelayTranscript({
             sessionId: session.claudeSessionId || preferredSessionId,
-            cwds: relayCwds
+            cwds: relayCwds,
+            exact: true
           })
           if (fresh) {
             transcript = fresh
@@ -1565,6 +1586,25 @@ async function relayThroughPty(session, prompt, { onText, signal, mode } = {}) {
         transcriptPoll = setInterval(() => {
           if (finalized) return
           try {
+            // Aún sin fichero (ventana sin sessionId, o id sin .jsonl todavía):
+            // se busca el que, desde la foto pre-write, contiene ESTE prompt.
+            // Es la única señal que no confunde a dos conversaciones vivas.
+            if (!transcript) {
+              const now = Date.now()
+              if (now - lastForkCheckAt < 1000) return
+              lastForkCheckAt = now
+              const found = detectForkedRelayTranscript({
+                cwds: relayCwds,
+                before: dirSnapsBefore,
+                excludeSessionId: null,
+                promptMarker: message
+              })
+              if (!found) return
+              transcript = { filePath: found.filePath, sessionId: found.sessionId, size: found.baseOffset, mtimeMs: 0 }
+              baseOffset = found.baseOffset
+              lastPolledSize = found.baseOffset
+              session.claudeSessionId = found.sessionId
+            }
             // Si el fichero no ha crecido no hay nada nuevo: un stat en vez de
             // parsear. Sin esto el poll trabaja en balde 3 veces por segundo.
             if (transcript) {
@@ -1966,16 +2006,14 @@ async function ensureSessionWorkspace(session, cwd) {
   if (!sessionGit) return
   const realCwd = resolveExistingDir(cwd) || resolveExistingDir(session.cwd)
   if (!realCwd) return
-  if (session.gitWorkspace) {
-    if (session.gitWorkspace.realCwd === realCwd) return       // restart/hot-switch: reusar worktree
-    finalizeWorkspaceForSession(session)                        // cambio de proyecto en la misma ventana
-  }
-  try {
-    session.gitWorkspace = await sessionGit.prepareSessionWorkspace({ realCwd })
-  } catch (err) {
-    console.warn('[session-git] prepare:', err?.message || err)
-    session.gitWorkspace = null
-  }
+  // UN worktree por ventana aunque lleguen dos peticiones a la vez (doble clic
+  // en el picker): ver main/session-workspace-gate.js. Reusa el worktree en
+  // restart/hot-switch y finaliza el anterior al cambiar de proyecto.
+  return ensureWorkspaceOnce(session, realCwd, {
+    prepare: (opts) => sessionGit.prepareSessionWorkspace(opts),
+    finalize: (s) => finalizeWorkspaceForSession(s),
+    warn: (err) => console.warn('[session-git] prepare:', err?.message || err)
+  })
 }
 
 function finalizeWorkspaceForSession(session) {
@@ -2091,7 +2129,7 @@ function startPty(session, cols, rows, cwd, args = []) {
   }
 
   // Snapshot ANTES del spawn solo si es claude — para capturar el sessionId que cree.
-  const sessionFilesBefore = session.activeCli === 'claude'
+  let sessionFilesBefore = session.activeCli === 'claude'
     ? snapshotClaudeSessions(session.gitWorkspace?.workCwd || session.cwd)
     : null
   // Un `--resume` FORKEA (regla dura, CLAUDE.md § Relay de Telegram): claude
@@ -2166,7 +2204,23 @@ function startPty(session, cols, rows, cwd, args = []) {
       const s = sessions.get(myWcId)
       if (!s || !s.pty || s.pty !== proc) return
       if (s.claudeSessionId) return
-      const sid = findUpdatedOrNewClaudeSessionId(s.gitWorkspace?.workCwd || s.cwd, sessionFilesBefore)
+      const watchCwd = s.gitWorkspace?.workCwd || s.cwd
+      // Solo un fichero NUEVO respecto a la foto pre-spawn, sin dueño, y único.
+      // El detector anterior aceptaba cualquier .jsonl que hubiera CRECIDO: con
+      // otra ventana (o un PTY oculto de Telegram) escribiendo en el mismo
+      // proyecto, esta ventana se quedaba con la conversación de la otra.
+      // Con un sub-chat vivo no se adopta nada: su --fork-session es justo un
+      // fichero nuevo en este proyecto; se refresca la foto para no adoptarlo
+      // después (mismo criterio que el vigía de forks de abajo).
+      let sid = null
+      if (subchatManager.hasAny()) {
+        try { sessionFilesBefore = snapshotClaudeSessions(watchCwd) } catch {}
+      } else {
+        sid = pickForkedSessionId({
+          groups: [{ rows: listClaudeSessionFilesWithMtime(watchCwd), before: sessionFilesBefore }],
+          excludeIds: knownClaudeSessionIds()
+        })
+      }
       if (sid) {
         s.claudeSessionId = sid
         if (s.gitWorkspace) sessionGitMap.recordActive({
@@ -2295,17 +2349,7 @@ function startPty(session, cols, rows, cwd, args = []) {
       if (s && s.win && !s.win.isDestroyed()) s.win.webContents.send('pty-exit')
     }
     if (s && s.pty === proc) {
-      // Espejo LAN: avisar a los espejos enganchados de que el PTY murió.
-      if (s.mirrorWatchers?.size) {
-        for (const watcher of Array.from(s.mirrorWatchers.values())) {
-          try { watcher.onExit({}) } catch {}
-        }
-        s.mirrorWatchers.clear()
-      }
-      try { s.mirrorGovernor?.dispose() } catch {}
-      s.mirrorGovernor = null
-      s.mirrorChunks = null
-      s.mirrorChunksBytes = 0
+      releaseMirrorWatchers(s)
       try { subchatManager.close(s.wcId, 'parent-pty-closed') } catch {}
       releaseVoiceMode(s.wcId)
       if (typeof s.relayCancel === 'function') {
@@ -2328,6 +2372,26 @@ function startPty(session, cols, rows, cwd, args = []) {
   return proc
 }
 
+// Espejo LAN: avisar a los espejos enganchados de que SU PTY murió y soltar
+// gobernador y ring. La llaman el onExit del PTY y killPty: killPty pone
+// s.pty = null antes de que llegue el onExit, cuya guarda (s.pty === proc) se
+// saltaba entonces la limpieza — tras reiniciar o cambiar de CLI el móvil
+// seguía enganchado escribiendo al PTY NUEVO, el resize del Mac se ignoraba
+// y el replay mezclaba bytes del anterior.
+function releaseMirrorWatchers(s) {
+  if (!s) return
+  if (s.mirrorWatchers?.size) {
+    for (const watcher of Array.from(s.mirrorWatchers.values())) {
+      try { watcher.onExit({}) } catch {}
+    }
+    s.mirrorWatchers.clear()
+  }
+  try { s.mirrorGovernor?.dispose() } catch {}
+  s.mirrorGovernor = null
+  s.mirrorChunks = null
+  s.mirrorChunksBytes = 0
+}
+
 function killPty(session) {
   if (!session) return
   try { subchatManager.close(session.wcId, 'parent-pty-closed') } catch {}
@@ -2343,6 +2407,7 @@ function killPty(session) {
     err.name = 'RelayPtyClosed'
     try { session.relayCancel(err) } catch {}
   }
+  releaseMirrorWatchers(session)
   session.pty._alive = false
   try { session.pty.kill() } catch {}
   session.pty = null
@@ -2378,6 +2443,7 @@ function destroySession(wcId) {
   killPty(s)
   finalizeWorkspaceForSession(s)
   unbindRelaySessionsByWcId(wcId)
+  forgetMirrorIdsForWindow(wcId)
   sessions.delete(wcId)
   if (primaryWcId === wcId) {
     // freeze snapshot
@@ -3247,27 +3313,37 @@ function applyTelegramNotifyBot() {
     // Turno escrito en el chat de avisos tras «Continuar»: mismo enrutado que
     // un mensaje del bot principal (binding → PTY oculto > headless --resume),
     // pero la respuesta vuelve por el bot de avisos.
-    onUserReply: async ({ chatId, text, session }) => {
+    onUserReply: async ({ chatId, text, session, signal }) => {
       if (!telegramBridge || typeof telegramBridge.onRunQuery !== 'function') {
         return { ok: false, text: 'El bridge principal no está disponible.' }
       }
       feedRepeatedPromptDetector(text, 'avisos')
       const cli = (session?.cli === 'codex') ? 'codex' : 'claude'
-      const sid = (typeof telegramBridge.getSessionId === 'function' && telegramBridge.getSessionId(String(chatId), cli)) || session?.sessionId || null
-      let acc = ''
-      const result = await telegramBridge.onRunQuery({
-        cli,
-        prompt: text,
-        userPrompt: text,
-        chatId: String(chatId),
-        sessionId: sid,
-        chatCwd: session?.cwd || undefined,
-        onText: (t) => { acc += t }
-      })
-      if (result?.sessionId && typeof telegramBridge.adoptSession === 'function') {
-        try { telegramBridge.adoptSession(String(chatId), cli, result.sessionId) } catch {}
+      // En la MISMA cola por chat que el bot principal: sin ella, un turno aquí
+      // y otro allí lanzaban dos --resume de la misma sesión a la vez y la
+      // conversación se bifurcaba. El sid se lee DENTRO del turno encolado: el
+      // turno anterior puede haber forkeado la sesión mientras esperábamos.
+      const run = async () => {
+        const sid = (typeof telegramBridge.getSessionId === 'function' && telegramBridge.getSessionId(String(chatId), cli)) || session?.sessionId || null
+        let acc = ''
+        const result = await telegramBridge.onRunQuery({
+          cli,
+          prompt: text,
+          userPrompt: text,
+          chatId: String(chatId),
+          sessionId: sid,
+          chatCwd: session?.cwd || undefined,
+          signal,
+          onText: (t) => { acc += t }
+        })
+        if (result?.sessionId && typeof telegramBridge.adoptSession === 'function') {
+          try { telegramBridge.adoptSession(String(chatId), cli, result.sessionId) } catch {}
+        }
+        return { ok: true, text: acc || result?.text || '' }
       }
-      return { ok: true, text: acc || result?.text || '' }
+      return typeof telegramBridge.runInChatQueue === 'function'
+        ? telegramBridge.runInChatQueue(chatId, run)
+        : run()
     }
   })
   telegramNotifyBot.start()
@@ -3621,6 +3697,9 @@ function resolveSessionIdForRelay(session) {
 
 const { runClaudeHeadless, runCodexHeadless } = createHeadlessRunners({
   cliMeta,
+  // Suelo de --model para quien llama sin modelo (delegaciones, kb, generador
+  // de automatizaciones): sin él reaparece el gate de contexto 1M.
+  getDefaultModel: getClaudeModel,
   buildRuntimeEnv,
   commandExists,
   buildFdLimitCommand,
@@ -3810,6 +3889,11 @@ app.whenReady().then(async () => {
       runClaudeHeadless,
       runCodexHeadless,
       appConfig,
+      // Config VIVA: saveAppConfig reasigna appConfig y el objeto de arriba se
+      // quedaba congelado en el del arranque (lo cambiado en Configuración o con
+      // /modelo no llegaba a las tareas). Suelo de --model: gate 1M.
+      getConfig: () => appConfig,
+      getDefaultModel: getClaudeModel,
       userDataDir: app.getPath('userData')
     })
     tasksInbox = createInbox({ userDataDir: app.getPath('userData') })
@@ -3842,6 +3926,16 @@ app.whenReady().then(async () => {
     })
     tasksScheduler.persistence = persistence
     await tasksScheduler.init()
+    // Los timers de Node no cuentan el tiempo dormido: tras un reposo, node-cron
+    // ni siquiera se entera a la hora. Al despertar el scheduler recorre lo
+    // perdido con el reloj real (hoy → se recupera; días anteriores → perdida
+    // y aviso; regla de Luismi). powerMonitor solo existe tras app ready.
+    {
+      const { powerMonitor } = require('electron')
+      const onWake = () => { try { tasksScheduler?.onSystemResume() } catch {} }
+      powerMonitor.on('resume', onWake)
+      powerMonitor.on('unlock-screen', onWake)
+    }
     sessionLinks = createSessionLinks({
       userDataDir: app.getPath('userData'),
       getTelegramSessionsByChat: null,
@@ -3890,6 +3984,23 @@ app.whenReady().then(async () => {
         for (const r of results || []) {
           try { sessionGitMap.markFinalized(r.claudeSessionId) } catch {}
         }
+        // La recuperación se tragaba los conflictos: el aviso solo existía en el
+        // finalize normal. Un único aviso agregado; las ramas quedan vivas.
+        const report = summarizeRecovery(results)
+        if (report) {
+          console.warn('[session-git]', report.body)
+          notifyNative({
+            title: report.title,
+            body: report.body,
+            fallback: () => {
+              try {
+                const box = { type: 'warning', title: report.title, message: 'Sesiones sin integrar', detail: report.body, buttons: ['Entendido'] }
+                const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed())
+                if (win) dialog.showMessageBox(win, box); else dialog.showMessageBox(box)
+              } catch {}
+            }
+          })
+        }
         await sessionGit.sweepOrphans({
           realCwds: [
             ...Object.values(sessionGitMap.all()).map((e) => e.realCwd),
@@ -3907,7 +4018,9 @@ app.whenReady().then(async () => {
         userDataDir: app.getPath('userData'),
         maxConcurrent: 3,
         broadcast: broadcastToAllWindows,
-        prepareWorkspace: ({ realCwd }) => sessionGit?.prepareSessionWorkspace({ realCwd }),
+        // Rama poweragent/delegation-*: el arranque NO la integra (antes caía en
+        // el discover de huérfanos y se mergeaba y pusheaba sola). Se queda para revisión.
+        prepareWorkspace: (opts) => sessionGit?.prepareSessionWorkspace({ ...opts, kind: 'delegation' }),
         finalizeWorkspace: (workspace) => sessionGit?.finalizeSessionWorkspace(workspace),
         runChild: ({ cli, ...opts }) => cli === 'codex'
           ? runCodexHeadless({ ...opts, origin: 'delegation' })
@@ -4004,6 +4117,9 @@ app.whenReady().then(async () => {
 
     whatsappClient = createWhatsAppClient({
       buildRuntimeEnv,
+      // Suelo de --model del auto-reply: sin él, con el bot en «Default» el spawn
+      // salía sin --model y reaparecía el gate de contexto 1M (regla del runbook).
+      getDefaultModel: getClaudeModel,
       transcribeAudio: (mediaPath) => transcribeAudioFile(mediaPath, buildRuntimeEnv()),
       onAutoReplySent: ({ jid, ok, mode, reason, text, error }) => {
         const chars = String(text || '').length
@@ -4341,14 +4457,18 @@ ipcMain.handle('last-context:clear', (event) => {
   } catch {}
 })
 
-ipcMain.handle('pty-restart', (event, { cwd, cols, rows } = {}) => {
+ipcMain.handle('pty-restart', (event, { cwd, cols, rows, resume } = {}) => {
   const s = getSessionByEvent(event)
   if (!s) return null
+  // resume: retomar la conversación de ESTA ventana (id verificado por los
+  // vigías, nunca adivinado). Lo pide guardar Configuración cuando cambia el
+  // modelo o el binario: antes se perdía la conversación por cambiar un ajuste.
+  const resumeId = resume ? semanticSessionId(s, s.activeCli) : ''
   killPty(s)
   return new Promise((resolve, reject) => {
     setTimeout(() => {
       ensureSessionWorkspace(s, cwd).then(() => {
-        startPty(s, cols, rows, cwd, buildClaudeLocalArgs(s.activeCli, null))
+        startPty(s, cols, rows, cwd, buildClaudeLocalArgs(s.activeCli, resumeId || null))
         if (s === sessions.get(primaryWcId)) updatePrimarySnapshot()
         resolve(s.cwd)
       }).catch(reject)
@@ -4744,21 +4864,29 @@ ipcMain.handle('search-session-content', async (event, cwd, query) => {
   return searchSessionContentInFiles({ entries, query: q, maxResults: 40 })
 })
 
-ipcMain.handle('delete-session', async (event, { cwd, sessionId }) => {
-  if (!isValidSessionId(sessionId)) return false
-  const dir = resolveClaudeProjectDir(cwd)
-  if (!dir) return false
-  const claudeRoot = path.join(os.homedir(), '.claude', 'projects')
-  if (!isPathSafe(dir, [claudeRoot])) return false
-  const file = path.join(dir, `${sessionId}.jsonl`)
-  if (!isPathSafe(file, [claudeRoot])) return false
-  if (fs.existsSync(file)) {
-    fs.unlinkSync(file)
-    forgetClaudeSessionTitle(file)
-    try { if (claudeSessionsIndex) claudeSessionsIndex.removeSession(cwd, sessionId) } catch {}
-    return true
+ipcMain.handle('delete-session', async (event, { cwd, sessionId, filePath } = {}) => {
+  if (!isValidSessionId(sessionId)) return { ok: false, error: 'Sesión no válida.' }
+  // La conversación de una ventana con terminal vivo no se borra: claude
+  // seguiría escribiendo y la sesión quedaría a medias.
+  for (const live of sessions.values()) {
+    if (live?.pty && (live.claudeSessionId === sessionId || live.codexSessionId === sessionId)) {
+      return { ok: false, error: 'Esa conversación está abierta en una ventana. Ciérrala antes de borrarla.' }
+    }
   }
-  return false
+  const claudeRoot = path.join(os.homedir(), '.claude', 'projects')
+  // La ruta del listado manda (sesiones de worktree): ver main/session-delete.js.
+  const r = resolveSessionFileToDelete({ sessionId, filePath, cwdDir: resolveClaudeProjectDir(cwd), claudeRoot })
+  if (!r.ok) return r
+  if (!isPathSafe(r.file, [claudeRoot])) return { ok: false, error: 'Ruta no permitida.' }
+  try {
+    fs.unlinkSync(r.file)
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { ok: false, error: 'El fichero de la sesión ya no existe.' }
+    return { ok: false, error: err?.message || String(err) }
+  }
+  forgetClaudeSessionTitle(r.file)
+  try { if (claudeSessionsIndex) claudeSessionsIndex.removeSession(cwd, sessionId) } catch {}
+  return { ok: true }
 })
 
 ipcMain.handle('update-session-title', async (_event, { cwd, sessionId, title }) => {
@@ -4773,19 +4901,16 @@ ipcMain.handle('update-session-title', async (_event, { cwd, sessionId, title })
     if (!isPathSafe(dir, [claudeRoot])) return { ok: false, error: 'Path not allowed' }
     const file = path.join(dir, `${sessionId}.jsonl`)
     if (!isPathSafe(file, [claudeRoot])) return { ok: false, error: 'Path not allowed' }
-    // PERF-H8: lectura async + write async para no bloquear main en transcripts grandes.
-    let raw
+    // Se AÑADE una línea custom-title (formato del /rename de Claude Code) en
+    // vez de reescribir el transcript: reescribirlo bajo una sesión viva perdía
+    // lo que claude escribiera entre medias y movía los offsets del relay y la
+    // voz. Ver main/session-custom-title.js.
     try {
-      raw = await fs.promises.readFile(file, 'utf-8')
-    } catch (err) {
-      if (err && err.code === 'ENOENT') return { ok: false, error: 'No encontré el archivo de sesión.' }
-      throw err
+      await fs.promises.access(file)
+    } catch {
+      return { ok: false, error: 'No encontré el archivo de sesión.' }
     }
-    const { updated, text: finalText } = retitleTranscript(raw, nextTitle)
-    if (!updated) {
-      return { ok: false, error: 'No encontré un mensaje de usuario para renombrar en esta sesión.' }
-    }
-    await atomicWriteFileAsync(file, finalText, 'utf-8')
+    await appendCustomTitle(file, sessionId, nextTitle)
     let stat = null
     try { stat = await fs.promises.stat(file) } catch {}
     rememberClaudeSessionTitle(file, {
@@ -4930,6 +5055,12 @@ registerProfilesEnterpriseIpc({
 
 ipcMain.handle('save-app-config', async (event, partialConfig) => {
   const previousDefault = appConfig.cli.defaultCli
+  // Foto PREVIA para decidir si el terminal de esta ventana se reinicia
+  // (main/config-save-pty.js): setActiveCli de más abajo ya mata el PTY.
+  const prevCliCfg = { ...appConfig.cli }
+  const sBefore = getSessionByEvent(event)
+  const prevActiveCli = sBefore?.activeCli
+  const hadPty = !!sBefore?.pty
   // SEC-H2/H3: allowlist estricta. enterprise.roles/operators/enabled NO se aceptan
   // desde este canal (usar 'enterprise:save-config'). lanServer.authToken NO se acepta
   // desde renderer. cli/telegram filtrados por campos válidos.
@@ -5017,7 +5148,14 @@ ipcMain.handle('save-app-config', async (event, partialConfig) => {
     telegram: telegramResult,
     warnings,
     config: appConfig,
-    lan: getLanServerStatus()
+    lan: getLanServerStatus(),
+    ptyRestart: decidePtyRestartOnSave({
+      prevCli: prevCliCfg,
+      nextCli: appConfig.cli,
+      prevActiveCli,
+      nextActiveCli: s?.activeCli,
+      hadPty
+    })
   }
 })
 

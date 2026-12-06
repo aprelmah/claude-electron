@@ -32,6 +32,24 @@ const FS_WATCH_DEBOUNCE_MS = 220
 const FS_WATCH_THROTTLE_MS = 900
 const FS_WATCH_POLL_INTERVAL_MS = 2200
 const AUTO_FS_WATCH_ID = '__auto__'
+// Topes por sesión: el servidor escucha hacia internet (túnel) y cada uno de
+// estos recursos lo paga el Mac. Sin tope, un cliente los agota a voluntad.
+const MAX_FS_WATCHERS_PER_SESSION = 8
+const MAX_AUDIO_BYTES = 8 * 1024 * 1024
+const MAX_AUDIO_QUEUE = 3
+// El input RAW del espejo es para TECLAS (Esc, flechas, Ctrl-C); el texto va
+// por mirror:send, que sanea. Un "input" gigante es un pegado sin sanear.
+const MAX_MIRROR_INPUT_CHARS = 8192
+const MIRROR_ATTACH_MAX_AGE_MS = 24 * 60 * 60 * 1000
+// Latido estándar de ws: un móvil que muere sin cerrar el TCP (pestaña
+// suspendida, cambio de red) deja un socket fantasma que retiene el
+// gobernador de tamaño del espejo. Sin pong ni mensaje en un ciclo → fuera.
+const WS_HEARTBEAT_INTERVAL_MS = 30 * 1000
+// Salida del PTY pendiente de enviar a un cliente que no drena: por encima de
+// esto se corta el socket (el cliente reconecta y recibe snapshot) en vez de
+// seguir apilando memoria en el proceso main.
+const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024
+const MIN_WS_MAX_PAYLOAD = 32 * 1024 * 1024
 
 const MIN_FS_LIMIT_BYTES = 64 * 1024
 const MAX_FS_LIMIT_BYTES = 32 * 1024 * 1024
@@ -120,6 +138,16 @@ const MIME_EXTENSION_HINTS = Object.freeze({
   'text/plain': '.txt',
   'application/json': '.json'
 })
+
+// El frame legítimo más grande es un adjunto en base64 (4/3 del binario) más
+// el sobre JSON. Redondeado a MiB y nunca por debajo de 32 MiB: fs:write de
+// texto no tiene tope propio. El default de ws (100 MiB) era memoria regalada.
+function computeWsMaxPayload(maxUploadBytes) {
+  const MiB = 1024 * 1024
+  const upload = Number(maxUploadBytes) > 0 ? Number(maxUploadBytes) : DEFAULT_FS_LIMITS.maxUploadBytes
+  const needed = Math.ceil((upload * 4) / 3) + MiB
+  return Math.max(MIN_WS_MAX_PAYLOAD, Math.ceil(needed / MiB) * MiB)
+}
 
 function clampLanPort(rawPort) {
   const n = Number.parseInt(String(rawPort || ''), 10)
@@ -991,6 +1019,22 @@ function buildWatchSnapshotDigest(rootPath, depth = MAX_FS_TREE_DEPTH, limit = M
   }
 }
 
+// Las fotos del móvil se quedaban en el tmp para siempre. Solo ficheros
+// normales (lstat: un symlink no arrastra nada de fuera) y solo los viejos:
+// el último adjunto puede estar aún escrito en el prompt sin enviar.
+async function purgeOldMirrorAttachments(dropDir, now = Date.now()) {
+  const cutoff = now - MIRROR_ATTACH_MAX_AGE_MS
+  let names = []
+  try { names = await fs.promises.readdir(dropDir) } catch { return }
+  for (const name of names) {
+    const filePath = path.join(dropDir, name)
+    try {
+      const stat = await fs.promises.lstat(filePath)
+      if (stat.isFile() && stat.mtimeMs < cutoff) await fs.promises.unlink(filePath)
+    } catch {}
+  }
+}
+
 function createLanWsServer(options = {}) {
   const getSessionConfig = typeof options.getSessionConfig === 'function'
     ? options.getSessionConfig
@@ -1018,6 +1062,9 @@ function createLanWsServer(options = {}) {
   const fsWatchDepth = Math.max(1, Math.min(Number.parseInt(fsWatchOptions.depth, 10) || MAX_FS_TREE_DEPTH, MAX_FS_TREE_DEPTH))
   const sessionLockTimeoutMs = Math.max(4000, Math.min(Number.parseInt(options.sessionLockTimeoutMs, 10) || SESSION_LOCK_TIMEOUT_MS, 60000))
   const sessionLockSweepMs = Math.max(500, Math.min(Number.parseInt(options.sessionLockSweepMs, 10) || SESSION_LOCK_SWEEP_MS, sessionLockTimeoutMs))
+  // Configurables solo para que los tests no esperen 30 s ni empujen 8 MiB.
+  const heartbeatIntervalMs = Math.max(50, Math.min(Number.parseInt(options.heartbeatIntervalMs, 10) || WS_HEARTBEAT_INTERVAL_MS, 5 * 60 * 1000))
+  const maxBufferedBytes = Math.max(64 * 1024, Number.parseInt(options.maxBufferedBytes, 10) || MAX_WS_BUFFERED_BYTES)
   // SEC-C1: auth Bearer token. Si getAuthToken devuelve un string no vacío,
   // toda conexión WS y endpoint HTTP (excepto /lan-client.html público)
   // exige ?token= o Authorization: Bearer match.
@@ -1128,9 +1175,14 @@ function createLanWsServer(options = {}) {
   let clientHtmlPath = options.clientHtmlPath || ''
 
   const sessions = new Map()
+  // Toda conexión viva, registrada o aún en el selector: `sessions` solo tiene
+  // las inicializadas, y un invitado esperando en el picker también hay que
+  // poder echarlo (revokeAllInvites).
+  const connections = new Set()
   const sessionLocks = new Map()
   const sessionInvites = createLanSessionInvites()
   let lockSweepTimer = null
+  let heartbeatTimer = null
 
   function emitAudit(action, details = {}) {
     if (!onAuditEvent) return
@@ -1679,6 +1731,74 @@ function createLanWsServer(options = {}) {
     lockSweepTimer = null
   }
 
+  // Se decide por la INVITACIÓN, no por la fachada: cuando el PTY del host
+  // sale, onExit deja ptyProcess a null y el flag _mirror desaparece con él.
+  function isMirrorSession(session) {
+    return session?.sessionInvite?.mode === 'mirror' || session?.ptyProcess?._mirror === true
+  }
+
+  function ensureHeartbeatTimer() {
+    if (heartbeatTimer) return
+    heartbeatTimer = setInterval(() => {
+      if (!wsServer) return
+      for (const client of wsServer.clients) {
+        if (client.isAlive === false) {
+          // terminate dispara el close normal: sesión fuera, PTY o espejo soltado.
+          try { client.terminate() } catch {}
+          continue
+        }
+        client.isAlive = false
+        try { client.ping() } catch {}
+      }
+    }, heartbeatIntervalMs)
+    if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref()
+  }
+
+  function clearHeartbeatTimer() {
+    if (!heartbeatTimer) return
+    try { clearInterval(heartbeatTimer) } catch {}
+    heartbeatTimer = null
+  }
+
+  // Toda salida de PTY pasa por aquí. Un cliente que no drena (túnel lento,
+  // móvil dormido con el TCP abierto) haría crecer bufferedAmount sin límite
+  // en el proceso main; se le corta y al reconectar recibe snapshot.
+  function sendPtyOutput(session, data) {
+    const sock = session.ws
+    if (!sock || sock.readyState !== 1) return
+    if (sock.bufferedAmount > maxBufferedBytes) {
+      logger(`[lan] ${session.id}: ${sock.bufferedAmount} bytes sin drenar, corto el socket`)
+      try { sock.terminate() } catch {}
+      return
+    }
+    safeSend(sock, { type: 'output', data: String(data), sessionId: session.id })
+  }
+
+  // "Cortar acceso": ninguna invitación sigue valiendo (tampoco el renewal de
+  // 4 h del espejo) y fuera todo el que entró por una, esté ya dentro o aún en
+  // el selector. El operador con Bearer se queda. El espejo DESENGANCHA por
+  // closeSession → killSessionPty → facade.kill(): el PTY del host no se toca.
+  function revokeAllInvites(reason = 'access-revoked') {
+    const invites = sessionInvites.size()
+    sessionInvites.clear()
+    let closedCount = 0
+    for (const session of Array.from(connections)) {
+      if (!session.sessionInvite && !isMirrorSession(session)) continue
+      // Marcado YA: un init en vuelo lo ve tras su await y no lanza nada.
+      session.closed = true
+      if (sessions.has(session.id)) {
+        closeSession(session.id, reason)
+      } else {
+        safeSend(session.ws, { type: 'status', state: reason, sessionId: session.id })
+        try { session.ws.close(1000, reason) } catch {}
+      }
+      closedCount += 1
+    }
+    emitAudit('lan_acceso_revocado', { invites, sessions: closedCount })
+    logger(`[lan] acceso revocado: ${invites} invitaciones, ${closedCount} sesiones`)
+    return { invites, sessions: closedCount }
+  }
+
   async function handleAudioMessage(session, payload) {
     if (!session.permissions[PERMISSION_KEYS.PTY_EXECUTE]) {
       safeSend(session.ws, {
@@ -1701,10 +1821,24 @@ function createLanWsServer(options = {}) {
       return
     }
 
+    // Una nota de voz de minutos son cientos de KB: 8 MiB es tope de sobra y
+    // evita que un cliente llene /tmp y la RAM con audios de 30 MiB. El base64
+    // se mide ANTES de decodificar para no reservar el buffer.
+    const tooBig = () => safeSend(session.ws, {
+      type: 'status',
+      state: 'error',
+      sessionId: session.id,
+      code: 'AUDIO_TOO_BIG',
+      message: `audio demasiado grande (máx ${MAX_AUDIO_BYTES / 1048576} MB)`
+    })
+    if (base64.length > Math.ceil((MAX_AUDIO_BYTES * 4) / 3) + 4) return tooBig()
+    const audioBuffer = Buffer.from(base64, 'base64')
+    if (audioBuffer.length > MAX_AUDIO_BYTES) return tooBig()
+
     const audioFilePath = path.join('/tmp', `wa-audio-${session.id}-${Date.now()}.webm`)
     safeSend(session.ws, { type: 'status', state: 'transcribing', sessionId: session.id })
     try {
-      await fs.promises.writeFile(audioFilePath, Buffer.from(base64, 'base64'))
+      await fs.promises.writeFile(audioFilePath, audioBuffer)
       const transcript = String(await transcribeAudio(audioFilePath)).trim()
       if (!transcript) throw new Error('Transcripción vacía')
       safeSend(session.ws, { type: 'transcript', text: transcript, sessionId: session.id })
@@ -1767,6 +1901,7 @@ function createLanWsServer(options = {}) {
     } catch (err) {
       return fail(`No pude guardar el adjunto: ${err?.message || err}`)
     }
+    await purgeOldMirrorAttachments(dropDir)
     // La ruta al prompt, con espacio final y SIN enter: el usuario remata.
     try { session.ptyProcess.write(`${filePath} `) } catch {}
     safeSend(session.ws, { type: 'mirror:attach-ok', sessionId: session.id, path: filePath, bytes: buffer.length })
@@ -2116,6 +2251,17 @@ function createLanWsServer(options = {}) {
       }
     }
     if (existing) closeFsWatcher(session, watchId, 'replaced', { emitEvent: false })
+
+    // Cada watcher es un fs.watch recursivo (o un poll con walk + sha1 en el
+    // hilo main) que vive lo que viva la sesión. El automático del listado
+    // es uno solo y lo gestiona el servidor: no cuenta.
+    if (!existing && options.auto !== true) {
+      let manual = 0
+      for (const watcherState of session.fsWatchers.values()) if (!watcherState.auto) manual += 1
+      if (manual >= MAX_FS_WATCHERS_PER_SESSION) {
+        throw createFsError('WATCH_LIMIT', `Máximo ${MAX_FS_WATCHERS_PER_SESSION} carpetas vigiladas por sesión: suelta alguna con fs:unwatch.`)
+      }
+    }
 
     const state = {
       id: watchId,
@@ -2755,7 +2901,11 @@ function createLanWsServer(options = {}) {
 
     const startSessionId = sanitizeResumeSessionId(payload?.sessionId || payload?.resumeSessionId || payload?.resume || '')
     const prepared = await ensureSessionPrepared(session, session.req)
+    // Si el socket se cerró durante el await, su handler de close ya pasó:
+    // seguir tomaría un lock y lanzaría un PTY que nadie va a cerrar.
+    if (session.closed) return
     const listed = await listReusableSessionsForConnection(session, prepared, { cli: requestedCli })
+    if (session.closed) return
 
     if (startSessionId && !listed.sessions.some((row) => row.id === startSessionId)) {
       safeSend(session.ws, {
@@ -2935,7 +3085,7 @@ function createLanWsServer(options = {}) {
     if (nextPty) {
       nextPty.onData((data) => {
         if (!nextPty._alive) return
-        safeSend(session.ws, { type: 'output', data: String(data), sessionId: session.id })
+        sendPtyOutput(session, data)
       })
 
       nextPty.onExit(({ exitCode, signal }) => {
@@ -2975,6 +3125,24 @@ function createLanWsServer(options = {}) {
   function onClientPayload(session, payload) {
     const msgType = trimToString(payload?.type, 100)
     const normalizedType = msgType.toLowerCase()
+
+    // El espejo SOLO engancha al terminal que ya existe. session:start en
+    // modo hot desenganchaba la fachada y lanzaba un claude nuevo en su sitio,
+    // y chat:ask corría un headless aparte aunque la capacidad dijera false.
+    if (isMirrorSession(session) && (
+      normalizedType.startsWith('session:') ||
+      normalizedType.startsWith('project:') ||
+      normalizedType === 'chat:ask'
+    )) {
+      safeSend(session.ws, {
+        type: 'status',
+        state: 'error',
+        sessionId: session.id,
+        code: 'MIRROR_ONLY',
+        message: `${msgType} no está disponible en el espejo: solo sigue al terminal del Mac.`
+      })
+      return
+    }
 
     if (msgType === 'session:heartbeat') {
       touchSessionLock(session, Date.now())
@@ -3085,6 +3253,18 @@ function createLanWsServer(options = {}) {
         })
         return
       }
+      // En espejo `input` es la vía RAW (sin sanear) de las teclas de control:
+      // nada legítimo llega aquí con 8 KB. El texto largo va por mirror:send.
+      if (isMirrorSession(session) && typeof payload.data === 'string' && payload.data.length > MAX_MIRROR_INPUT_CHARS) {
+        safeSend(session.ws, {
+          type: 'status',
+          state: 'warning',
+          sessionId: session.id,
+          code: 'MIRROR_INPUT_TOO_LONG',
+          message: `Entrada descartada: más de ${MAX_MIRROR_INPUT_CHARS} caracteres en crudo. Usa la barra de escritura.`
+        })
+        return
+      }
       if (session.ptyProcess?._alive && typeof payload.data === 'string') {
         try { session.ptyProcess.write(payload.data) } catch {}
       }
@@ -3105,9 +3285,23 @@ function createLanWsServer(options = {}) {
 
     if (msgType === 'audio') {
       touchSessionLock(session, Date.now())
+      // La cola encadenaba sin fondo: cada audio retiene su base64 en memoria
+      // hasta que le toca transcribirse. Más de 3 pendientes → rechazo.
+      if ((session.audioPending || 0) >= MAX_AUDIO_QUEUE) {
+        safeSend(session.ws, {
+          type: 'status',
+          state: 'error',
+          sessionId: session.id,
+          code: 'AUDIO_QUEUE_FULL',
+          message: `Hay ${MAX_AUDIO_QUEUE} audios esperando transcripción: espera a que terminen.`
+        })
+        return
+      }
+      session.audioPending = (session.audioPending || 0) + 1
       session.audioQueue = (session.audioQueue || Promise.resolve())
         .then(() => handleAudioMessage(session, payload))
         .catch(() => {})
+        .finally(() => { session.audioPending = Math.max(0, (session.audioPending || 1) - 1) })
       return
     }
 
@@ -3289,7 +3483,7 @@ function createLanWsServer(options = {}) {
         // los pegados delimitados: sin este dato, un texto multilínea del móvil
         // se enviaría a trozos (cada \n es un ENTER).
         session.mirrorPasteMode = detectBracketedPaste(session.mirrorPasteMode, data)
-        safeSend(session.ws, { type: 'output', data: String(data), sessionId: session.id })
+        sendPtyOutput(session, data)
       },
       onExit: ({ exitCode, signal } = {}) => {
         safeSend(session.ws, { type: 'status', state: 'pty-exit', sessionId: session.id, exitCode, signal })
@@ -3322,8 +3516,22 @@ function createLanWsServer(options = {}) {
     session.ptyProcess = facade
     session.cli = sanitizeCliChoice(target.cli) || 'claude'
     session.cwd = trimToString(target.cwd, 4000) || session.cwd
-    session.permissions = { ...DEFAULT_PERMISSIONS, [PERMISSION_KEYS.PTY_EXECUTE]: true }
-    session.context = { ...session.context, mode: 'mirror' }
+    // El espejo es el TERMINAL y nada más. Heredaba los fs.* por defecto con
+    // $HOME como raíz: un QR fotografiado leía (y borraba) cualquier fichero
+    // del usuario, config.json con el Bearer incluido. Fotos y archivos del
+    // móvil van por mirror:attach, que escribe solo en su cajón temporal.
+    session.permissions = {
+      ...DEFAULT_PERMISSIONS,
+      [PERMISSION_KEYS.PTY_EXECUTE]: true,
+      [PERMISSION_KEYS.FS_READ]: false,
+      [PERMISSION_KEYS.FS_WRITE]: false,
+      [PERMISSION_KEYS.FS_LIST]: false,
+      [PERMISSION_KEYS.FS_DELETE]: false,
+      [PERMISSION_KEYS.FS_RENAME]: false,
+      [PERMISSION_KEYS.VIEWER_OPEN]: false
+    }
+    session.pathPolicy = { allowedRoots: [], readOnlyRoots: [] }
+    session.context = { ...session.context, mode: 'mirror', allowedRoots: [], readOnlyRoots: [] }
     sessions.set(session.id, session)
     session.initialized = true
     session.initInFlight = false
@@ -3388,8 +3596,23 @@ function createLanWsServer(options = {}) {
     logger(`[lan] mirror connected ${session.id} from ${session.ip || 'unknown'}`)
   }
 
+  // El init espera en awaits (config, worktree) y el socket puede cerrarse en
+  // ese hueco. Su handler de close sale sin hacer nada porque la sesión aún no
+  // está registrada, así que lo que el init haya reservado lo suelta él aquí,
+  // por el mismo camino que el close: lock, worktree (finalize) y PTY.
+  function abandonClosedInit(session, ptyProcess = null) {
+    session.initInFlight = false
+    if (ptyProcess) {
+      try { ptyProcess._alive = false } catch {}
+      try { ptyProcess.kill() } catch {}
+    }
+    releaseSessionLock(session, 'ws-closed-during-init')
+    finalizeSessionGitWorkspace(session)
+    logger(`[lan] init abandonado ${session.id}: el socket se cerró mientras arrancaba`)
+  }
+
   async function initializeSession(session, req, options = {}) {
-    if (session.initialized || session.initInFlight) return
+    if (session.initialized || session.initInFlight || session.closed) return
     session.initInFlight = true
     if (session.initTimer) {
       try { clearTimeout(session.initTimer) } catch {}
@@ -3414,6 +3637,7 @@ function createLanWsServer(options = {}) {
       try { session.ws.close(1011, 'session-config-error') } catch {}
       return
     }
+    if (session.closed) return abandonClosedInit(session)
 
     session.cli = resolved.cli
     session.cwd = resolved.cwd
@@ -3434,6 +3658,7 @@ function createLanWsServer(options = {}) {
         session.gitWorkspace = null
       }
     }
+    if (session.closed) return abandonClosedInit(session)
 
     emitAudit('empresa_contexto_resuelto', {
       ...auditActor(session),
@@ -3475,6 +3700,9 @@ function createLanWsServer(options = {}) {
       }
     }
 
+    // Jamás registrar una sesión cerrada: nadie la sacaría de `sessions`.
+    if (session.closed) return abandonClosedInit(session, ptyProcess)
+
     session.ptyProcess = ptyProcess
     if (ptyProcess) {
       try { ptyProcess._alive = true } catch {}
@@ -3502,7 +3730,7 @@ function createLanWsServer(options = {}) {
     if (ptyProcess) {
       ptyProcess.onData((data) => {
         if (!ptyProcess._alive) return
-        safeSend(session.ws, { type: 'output', data: String(data), sessionId: session.id })
+        sendPtyOutput(session, data)
       })
 
       ptyProcess.onExit(({ exitCode, signal }) => {
@@ -3613,6 +3841,10 @@ function createLanWsServer(options = {}) {
       chatAbortController: null,
       chatSessionId: '',
       audioQueue: Promise.resolve(),
+      audioPending: 0,
+      // true desde que el socket se cierra (o se revoca el acceso): los awaits
+      // del arranque lo miran al volver para no lanzar nada huérfano.
+      closed: false,
       initialized: false,
       initInFlight: false,
       initTimer: null,
@@ -3657,11 +3889,16 @@ function createLanWsServer(options = {}) {
           source: initialRequested.source || 'query'
         }
       },
+      // Sin raíces hasta que la config resuelta diga cuáles: initializeSession
+      // pone las suyas, y quien no pase por ahí (el espejo) no hereda $HOME.
       pathPolicy: {
-        allowedRoots: normalizeRootEntries([os.homedir()], [os.homedir()]),
+        allowedRoots: [],
         readOnlyRoots: []
       }
     }
+    connections.add(session)
+    ws.isAlive = true
+    ws.on('pong', () => { ws.isAlive = true })
 
     const maybeStartSession = (source = 'auto') => {
       if (session.manualSessionSelector && source === 'auto') return
@@ -3691,6 +3928,9 @@ function createLanWsServer(options = {}) {
     }
 
     ws.on('message', (raw) => {
+      // Cualquier mensaje prueba que el cliente vive, aunque un proxy se
+      // coma los pong (el espejo manda su propio ping JSON cada 30 s).
+      ws.isAlive = true
       if (!raw) return
       const payload = parseJsonMessage(raw)
       if (!payload || typeof payload !== 'object') {
@@ -3787,6 +4027,9 @@ function createLanWsServer(options = {}) {
     })
 
     ws.on('close', () => {
+      // Antes que nada: un init que esté en un await lo verá al volver.
+      session.closed = true
+      connections.delete(session)
       if (session.initTimer) {
         try { clearTimeout(session.initTimer) } catch {}
         session.initTimer = null
@@ -3802,6 +4045,8 @@ function createLanWsServer(options = {}) {
     })
 
     ws.on('error', () => {
+      session.closed = true
+      connections.delete(session)
       if (session.initTimer) {
         try { clearTimeout(session.initTimer) } catch {}
         session.initTimer = null
@@ -3910,6 +4155,9 @@ function createLanWsServer(options = {}) {
     wsServer = new WebSocketServer({
       port,
       host: '0.0.0.0',
+      // Un frame por encima del adjunto máximo se corta con 1009 antes de
+      // reservar memoria para él (ws por defecto aceptaba 100 MiB).
+      maxPayload: computeWsMaxPayload(defaultFsLimits.maxUploadBytes),
       // SEC-C1: rechazar handshake si el token no es válido (no abrir socket).
       verifyClient: (info, cb) => {
         const ok = isAuthorizedReq(info.req) || hasValidSessionInvite(info.req)
@@ -3944,6 +4192,7 @@ function createLanWsServer(options = {}) {
 
     running = true
     ensureLockSweepTimer()
+    ensureHeartbeatTimer()
     logger(`[lan] ws server started on ${lanIp}:${port}`)
     return {
       ok: true,
@@ -3959,6 +4208,7 @@ function createLanWsServer(options = {}) {
   async function stop() {
     closeAllSessions('server-stopped')
     clearLockSweepTimer()
+    clearHeartbeatTimer()
 
     const wsToClose = wsServer
     const httpToClose = httpServer
@@ -4002,6 +4252,7 @@ function createLanWsServer(options = {}) {
     listSessions,
     closeSession,
     createSessionInvite,
+    revokeAllInvites,
     getStatus,
     isRunning: () => running
   }
@@ -4014,6 +4265,7 @@ module.exports = {
   DEFAULT_LAN_WS_PORT,
   // Exposed for tests only — defensa NAS/SMB
   __test__: {
+    computeWsMaxPayload,
     ensureSafeRequestedPath,
     resolveExistingDir,
     listDirectoryTree

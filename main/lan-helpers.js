@@ -13,6 +13,17 @@ function buildLanSessionLegacyRoots(baseCwd) {
   return Array.from(roots).map((item) => path.resolve(item))
 }
 
+// Raíces de ficheros de una sesión LAN. Un invitado (enlace de cliente) ve SU
+// carpeta y nada más: con las raíces legacy (cwd + $HOME) un fs:read sacaba el
+// Bearer permanente de config.json, y la invitación —la única llave que puede
+// salir a internet— se convertía en credencial persistente. El operador con
+// Bearer conserva su comportamiento.
+function resolveLanAllowedRoots({ hasValidInvite, cwd, enterpriseRoots } = {}) {
+  if (hasValidInvite) return cwd ? [path.resolve(cwd)] : []
+  if (Array.isArray(enterpriseRoots)) return [...enterpriseRoots]
+  return buildLanSessionLegacyRoots(cwd)
+}
+
 function createLanPermissionNormalizer({ LAN_PERMISSION_KEYS, DEFAULT_LAN_ROLE_PERMISSIONS }) {
   return function normalizeLanPermissionMap(rawPermissions) {
     const src = rawPermissions && typeof rawPermissions === 'object' ? rawPermissions : {}
@@ -49,7 +60,7 @@ function sanitizeLanRequestedEffort(raw, cli = '') {
   return ''
 }
 
-function buildLanCliArgs(cli, { model = '', effort = '' } = {}) {
+function buildLanCliArgs(cli, { model = '', effort = '', restricted = false } = {}) {
   const args = []
   if (cli === 'codex') {
     args.push('--no-alt-screen')
@@ -61,6 +72,10 @@ function buildLanCliArgs(cli, { model = '', effort = '' } = {}) {
   // 1M (claude-opus-4-8[1m]) que exige usage credits y rompe headless/LAN.
   args.push('--model', model || 'opus')
   if (effort) args.push('--effort', effort)
+  // Cliente invitado: el modelo sin herramientas que ejecuten código, ficheros
+  // solo en el cwd y sin los settings/hooks del dueño. NO cierra el "!cmd" del
+  // TUI (medido): eso necesita sandbox del SO.
+  if (restricted) args.push('--restricted')
   return args
 }
 
@@ -84,6 +99,7 @@ module.exports = {
   LAN_CLAUDE_EFFORT_LEVELS,
   LAN_CODEX_EFFORT_LEVELS,
   buildLanSessionLegacyRoots,
+  resolveLanAllowedRoots,
   createLanPermissionNormalizer,
   sanitizeLanRequestedModel,
   sanitizeLanRequestedCli,

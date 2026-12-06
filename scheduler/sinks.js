@@ -1,3 +1,11 @@
+// 'missed' = no llegó a ejecutarse (Mac en reposo a la hora y no era del mismo
+// día): decir ERROR confundiría, no falló nada.
+function statusLabel(status) {
+  if (status === 'ok') return 'OK'
+  if (status === 'missed') return 'PERDIDA'
+  return 'ERROR'
+}
+
 function createSinks({ telegramBridge, broadcastToAllWindows, onEnsureHiddenPty, getNotifyBot, getNotifyChatId }) {
   return {
     notifyMacOS: ({ task, run }) => {
@@ -6,7 +14,9 @@ function createSinks({ telegramBridge, broadcastToAllWindows, onEnsureHiddenPty,
         const ok = run.status === 'ok'
         const body = ok
           ? `OK · ${(run.durationMs / 1000).toFixed(1)}s`
-          : `Error: ${run.error || 'desconocido'}`
+          : run.status === 'missed'
+            ? (run.error || 'No se ejecutó a su hora')
+            : `Error: ${run.error || 'desconocido'}`
         new Notification({
           title: `Tarea: ${task.name}`,
           body,
@@ -38,7 +48,7 @@ function createSinks({ telegramBridge, broadcastToAllWindows, onEnsureHiddenPty,
         // la sesión del run es opt-in vía botón inline, nunca efecto colateral.
         const notify = typeof getNotifyBot === 'function' ? getNotifyBot() : null
         if (notify && notify.running) {
-          const nHead = `⏰ ${task.name} — ${run.status === 'ok' ? 'OK' : 'ERROR'}`
+          const nHead = `⏰ ${task.name} — ${statusLabel(run.status)}`
           const nBody = run.status === 'ok'
             ? ((run.output && run.output.slice(0, 3500)) || '(sin salida)')
             : (run.error || '(error desconocido)')
@@ -62,7 +72,7 @@ function createSinks({ telegramBridge, broadcastToAllWindows, onEnsureHiddenPty,
         if (!bridge.running) { log(`task=${task.name}: bridge.running=false`); return }
         const send = bridge.sendMessageTo || bridge.sendMessage
         if (typeof send !== 'function') { log(`task=${task.name}: no send fn (typeof sendMessageTo=${typeof bridge.sendMessageTo} sendMessage=${typeof bridge.sendMessage})`); return }
-        const head = `⏰ ${task.name} — ${run.status === 'ok' ? 'OK' : 'ERROR'}`
+        const head = `⏰ ${task.name} — ${statusLabel(run.status)}`
         const body = run.status === 'ok'
           ? ((run.output && run.output.slice(0, 3500)) || '(sin salida)')
           : (run.error || '(error desconocido)')
@@ -134,4 +144,4 @@ function createInboxSink({ inbox, broadcast }) {
   }
 }
 
-module.exports = { createSinks, createInboxSink }
+module.exports = { createSinks, createInboxSink, statusLabel }

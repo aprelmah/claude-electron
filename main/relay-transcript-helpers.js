@@ -39,17 +39,6 @@ function createRelayTranscriptHelpers({
     return snap
   }
 
-  function findUpdatedOrNewClaudeSessionId(cwd, snapshotBefore) {
-    if (!snapshotBefore) return null
-    const rows = listClaudeSessionFilesWithMtime(cwd)
-    for (const row of rows) {
-      const prevMtime = snapshotBefore.get(row.file)
-      if (prevMtime == null) return row.sessionId
-      if (row.mtimeMs > prevMtime) return row.sessionId
-    }
-    return null
-  }
-
   function snapshotClaudeSessionMeta(cwd) {
     const dir = claudeProjectSessionsDir(cwd)
     const snap = new Map()
@@ -78,7 +67,12 @@ function createRelayTranscriptHelpers({
   //
   // Estrategia: el fichero se llama <sessionId>.jsonl, así que se busca por
   // nombre — primero en los cwds conocidos, luego en todo ~/.claude/projects.
-  function findRelayTranscript({ sessionId, cwds = [] } = {}) {
+  //
+  // exact:true → o el fichero de ESE sessionId, o null. Sin él, a falta de
+  // fichero se devuelve el .jsonl más reciente: vale para PINTAR, jamás para
+  // decidir de quién es un turno ni para persistir un id (regla dura).
+  function findRelayTranscript({ sessionId, cwds = [], exact = false } = {}) {
+    if (exact && !sessionId) return null
     const dirs = []
     for (const cwd of cwds) {
       if (!cwd) continue
@@ -114,6 +108,8 @@ function createRelayTranscriptHelpers({
         }
       } catch {}
     }
+
+    if (exact) return null
 
     // Sin sessionId (o sesión aún sin fichero): el .jsonl más reciente de los
     // directorios candidatos.
@@ -477,7 +473,6 @@ function createRelayTranscriptHelpers({
     claudeProjectSessionsDir,
     listClaudeSessionFilesWithMtime,
     snapshotClaudeSessions,
-    findUpdatedOrNewClaudeSessionId,
     snapshotClaudeSessionMeta,
     findRelayTranscript,
     findResumableCwdInTranscript,

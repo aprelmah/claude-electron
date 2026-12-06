@@ -7,6 +7,7 @@ const os = require('os')
 const path = require('path')
 const { WebSocket } = require('ws')
 const { createLanWsServer } = require('../main/ws-server')
+const PORTS = require('./helpers/test-ports').forFile(__filename)
 
 // Por qué existe este fichero: el modo ESPEJO engancha una conexión LAN al PTY
 // VIVO del terminal local (mismo hilo, misma pantalla). Sus dos invariantes
@@ -15,7 +16,6 @@ const { createLanWsServer } = require('../main/ws-server')
 // pero JAMÁS mata el PTY del host (killSessionPty llama kill() del facade).
 
 // Banda de puertos propia de este fichero (regla: jamás el rango efímero).
-const PORT_BASE = 18400
 
 function makeFixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lan-mirror-'))
@@ -86,7 +86,7 @@ function makeMirrorHost() {
 
 test('el espejo conecta directo, recibe snapshot+stream y sus teclas llegan al PTY del host', async () => {
   const { html } = makeFixture()
-  const port = PORT_BASE + Math.floor(Math.random() * 60)
+  const port = PORTS.next()
   const host = makeMirrorHost()
   const server = createLanWsServer({
     clientHtmlPath: html,
@@ -159,7 +159,7 @@ test('el espejo conecta directo, recibe snapshot+stream y sus teclas llegan al P
 
 test('mirror:send manda el texto entero y el ENTER APARTE (el móvil ya no teclea al PTY)', async () => {
   const { html } = makeFixture()
-  const port = PORT_BASE + 140 + Math.floor(Math.random() * 40)
+  const port = PORTS.next()
   const host = makeMirrorHost()
   const server = createLanWsServer({
     clientHtmlPath: html,
@@ -210,7 +210,7 @@ test('mirror:send manda el texto entero y el ENTER APARTE (el móvil ya no tecle
 
 test('cerrar el espejo DESENGANCHA sin matar el PTY del host', async () => {
   const { html } = makeFixture()
-  const port = PORT_BASE + 60 + Math.floor(Math.random() * 40)
+  const port = PORTS.next()
   const host = makeMirrorHost()
   const server = createLanWsServer({
     clientHtmlPath: html,
@@ -245,7 +245,7 @@ test('cerrar el espejo DESENGANCHA sin matar el PTY del host', async () => {
 
 test('espejo con el terminal ya cerrado → error claro, nunca una sesión fantasma', async () => {
   const { html } = makeFixture()
-  const port = PORT_BASE + 100 + Math.floor(Math.random() * 40)
+  const port = PORTS.next()
   const host = makeMirrorHost()
   const server = createLanWsServer({
     clientHtmlPath: html,
@@ -276,7 +276,7 @@ test('espejo con el terminal ya cerrado → error claro, nunca una sesión fanta
 
 test('audio y adjuntos en espejo: transcript con ENTER aparte y ruta del fichero sin enter', async () => {
   const { html } = makeFixture()
-  const port = PORT_BASE + 180 + Math.floor(Math.random() * 40)
+  const port = PORTS.next()
   const host = makeMirrorHost()
   const server = createLanWsServer({
     clientHtmlPath: html,
@@ -329,7 +329,7 @@ test('audio y adjuntos en espejo: transcript con ENTER aparte y ruta del fichero
 // acceso tiene un techo absoluto.
 test('al conectar el espejo llega un renewal por el WS; el renewal reconecta pero no se encadena', async () => {
   const { html } = makeFixture()
-  const port = PORT_BASE + 220 + Math.floor(Math.random() * 40)
+  const port = PORTS.next()
   const host = makeMirrorHost()
   const server = createLanWsServer({
     clientHtmlPath: html,
@@ -396,7 +396,7 @@ test('al conectar el espejo llega un renewal por el WS; el renewal reconecta per
 
 test('la invitación espejo no exige cwd ni sessionId (no hay nada que resumir)', async () => {
   const { html } = makeFixture()
-  const port = PORT_BASE + 140 + Math.floor(Math.random() * 40)
+  const port = PORTS.next()
   const server = createLanWsServer({
     clientHtmlPath: html,
     getAuthToken: () => 'bearer-cuatro',
@@ -414,7 +414,7 @@ test('la invitación espejo no exige cwd ni sessionId (no hay nada que resumir)'
 
 test('mirror:fit — el móvil pide SU rejilla, el clamp protege al PTY y la confirmación vuelve como mirror:resize', async () => {
   const { html } = makeFixture()
-  const port = PORT_BASE + 190 + Math.floor(Math.random() * 40)
+  const port = PORTS.next()
   const host = makeMirrorHost()
   const server = createLanWsServer({
     clientHtmlPath: html,
@@ -461,7 +461,7 @@ test('mirror:fit — el móvil pide SU rejilla, el clamp protege al PTY y la con
 
 test('el snapshot preferido es el buffer SERIALIZADO del Mac; sin él, cae al ring', async () => {
   const { html } = makeFixture()
-  const port = PORT_BASE + 240 + Math.floor(Math.random() * 40)
+  const port = PORTS.next()
   const host = makeMirrorHost()
   // El host sabe serializar: eso (pantalla + scrollback real) es lo que ve el móvil.
   const original = host.attachLocalMirror
@@ -496,7 +496,7 @@ test('el snapshot preferido es el buffer SERIALIZADO del Mac; sin él, cae al ri
 
 test('si la serialización falla o llega vacía, el ring de siempre salva el snapshot', async () => {
   const { html } = makeFixture()
-  const port = PORT_BASE + 290 + Math.floor(Math.random() * 40)
+  const port = PORTS.next()
   const host = makeMirrorHost()
   const original = host.attachLocalMirror
   host.attachLocalMirror = (id, handlers) => {

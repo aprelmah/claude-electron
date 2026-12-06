@@ -8,6 +8,7 @@ const os = require('os')
 const path = require('path')
 const { WebSocket } = require('ws')
 const { createLanWsServer } = require('../main/ws-server')
+const PORTS = require('./helpers/test-ports').forFile(__filename)
 
 function makeFixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lan-invite-'))
@@ -63,7 +64,7 @@ function waitForMessageType(ws, type) {
 
 test('la invitación temporal abre la página y el WS sin filtrar el Bearer', async (t) => {
   const { cwd, html } = makeFixture()
-  const port = 18300 + Math.floor(Math.random() * 80)
+  const port = PORTS.next()
   let resolverInput = null
   const server = createLanWsServer({
     clientHtmlPath: html,

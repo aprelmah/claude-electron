@@ -4,6 +4,45 @@
 ;(function () {
   'use strict'
 
+  // ── Decisiones puras (tests/whatsapp-panel-pure.test.js) ──
+  // Viven DENTRO de la IIFE: los <script> del renderer comparten ámbito global
+  // y un nombre suelto aquí podría chocar con otro fichero. Se exportan solo si
+  // hay `module` (require desde los tests); sin DOM no se monta nada.
+
+  // pick-file devuelve una LISTA de rutas ([] si cancelas). El panel esperaba
+  // cadena u objeto con .path → ruta undefined y "Adjuntar" salía mudo desde
+  // mayo. Se acepta lo viejo por compatibilidad.
+  function pickedFilePath(picked) {
+    const first = Array.isArray(picked) ? picked[0] : picked
+    if (typeof first === 'string') return first || null
+    if (first && typeof first === 'object') {
+      const p = first.path || first.filePath
+      return typeof p === 'string' && p ? p : null
+    }
+    return null
+  }
+
+  // En la ventana principal el botón abre la ventana aparte: el cajón vive
+  // oculto y "oculto" se tomaba como motivo para pitar → pitaba por cada
+  // mensaje (y doble si la ventana aparte no tenía foco). Mensajes propios y
+  // respuestas del bot (fromMe) no avisan nunca: los acabas de mandar tú.
+  function shouldBeepForMessage({ fromMe, standalone, panelVisible, windowFocused } = {}) {
+    if (fromMe === true) return false
+    if (!standalone && !panelVisible) return false
+    return !windowFocused
+  }
+
+  // El sondeo de 15 s solo tiene sentido donde alguien mira el panel. En la
+  // principal con el cajón oculto el badge lo mantienen los eventos.
+  function shouldPollChats({ standalone, panelVisible } = {}) {
+    return !!standalone || !!panelVisible
+  }
+
+  if (typeof module === 'object' && module && module.exports) {
+    module.exports = { pickedFilePath, shouldBeepForMessage, shouldPollChats }
+  }
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+
   const LS_LAST_CHAT = 'poweragent_wa_last_chat'
   const LS_PANEL_W = 'poweragent_wa_panel_width'
   const LS_PANEL_OPEN = 'poweragent_wa_panel_open'
@@ -1842,9 +1881,7 @@ body.light .wa-bubble-quoted-body { color: rgba(0,0,0,0.55); }
       showInputError('Adjuntar no disponible')
       return
     }
-    const picked = await window.api.pickFile()
-    if (!picked) return
-    const path = typeof picked === 'string' ? picked : (picked.path || picked.filePath)
+    const path = pickedFilePath(await window.api.pickFile())
     if (!path) return
     const ext = (path.split('.').pop() || '').toLowerCase()
     const caption = inputEl.value.trim()
@@ -2416,6 +2453,12 @@ body.light .wa-bubble-quoted-body { color: rgba(0,0,0,0.55); }
   }
 
   // ── Apertura/cierre del panel ──
+  // En standalone el panel ocupa la ventana: siempre visible.
+  function isPanelVisible() {
+    if (STANDALONE) return true
+    return !!panelEl && !panelEl.classList.contains('hidden')
+  }
+
   function togglePanel(force) {
     const open = (typeof force === 'boolean') ? force : panelEl.classList.contains('hidden')
     if (open) {
@@ -2423,8 +2466,9 @@ body.light .wa-bubble-quoted-body { color: rgba(0,0,0,0.55); }
       requestAnimationFrame(() => panelEl.classList.add('wa-open'))
       try { localStorage.setItem(LS_PANEL_OPEN, '1') } catch {}
       toggleBtn.classList.add('active')
-      // refrescar al abrir
-      refreshStatus(); refreshChats()
+      // refrescar al abrir: con el cajón oculto no hay sondeo de 15 s, así
+      // que el estado del bridge también puede venir rancio.
+      refreshBridgeStatus(); refreshStatus(); refreshChats()
     } else {
       panelEl.classList.remove('wa-open')
       setTimeout(() => panelEl.classList.add('hidden'), 200)
@@ -2515,8 +2559,12 @@ body.light .wa-bubble-quoted-body { color: rgba(0,0,0,0.55); }
             setTimeout(() => row && row.classList.remove('wa-pulse'), 1200)
           }
         }
-        const drawerHidden = !STANDALONE && panelEl && panelEl.classList.contains('hidden')
-        if (drawerHidden || !document.hasFocus()) playBeep()
+        if (shouldBeepForMessage({
+          fromMe: message.fromMe === true,
+          standalone: STANDALONE,
+          panelVisible: isPanelVisible(),
+          windowFocused: document.hasFocus()
+        })) playBeep()
         refreshChats()
       })
       if (typeof u === 'function') unsubs.push(u)
@@ -2710,7 +2758,12 @@ body.light .wa-bubble-quoted-body { color: rgba(0,0,0,0.55); }
           if (last && chats.find(c => c.jid === last)) selectChat(last)
         } catch {}
       })
-      pollTimerId = setInterval(() => { refreshBridgeStatus(); refreshStatus(); refreshChats() }, 15000)
+      pollTimerId = setInterval(() => {
+        // Ventana principal con el cajón oculto: no sondea (lo hace la ventana
+        // aparte, y togglePanel refresca al abrir el cajón).
+        if (!shouldPollChats({ standalone: STANDALONE, panelVisible: isPanelVisible() })) return
+        refreshBridgeStatus(); refreshStatus(); refreshChats()
+      }, 15000)
     }
 
     window.addEventListener('beforeunload', () => {

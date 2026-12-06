@@ -199,3 +199,57 @@ test('el silencio corta antes de convertir nada', async () => {
   await assert.rejects(t.transcribeAudioFile(input, {}), /silencio/)
   assert.strictEqual(calls.length, 0)
 })
+
+// Un ffmpeg o whisper colgado dejaba la nota de voz colgada para siempre y, como
+// el bridge serializa por chat, también todos los mensajes siguientes del chat.
+function hangingSpawn({ hangOn }) {
+  const killed = []
+  const spawnFn = (bin, args) => {
+    const p = fakeProc()
+    p.kill = (sig) => { killed.push({ bin, sig }) }
+    const isWhisper = args.includes('-otxt')
+    if ((hangOn === 'ffmpeg' && !isWhisper) || (hangOn === 'whisper' && isWhisper)) return p
+    setImmediate(() => {
+      if (isWhisper) { p.emit('close', 0); return }
+      fs.writeFileSync(args[args.length - 1], Buffer.alloc(44 + 5 * BYTES_PER_SEC))
+      p.emit('close', 0)
+    })
+    return p
+  }
+  return { spawnFn, killed }
+}
+
+test('ffmpeg colgado: se mata y la transcripción falla con un error claro', async () => {
+  const tmpDir = mkTmpDir()
+  const { spawnFn, killed } = hangingSpawn({ hangOn: 'ffmpeg' })
+  const t = createTranscriber({
+    getWhisperBin: () => 'whisper-falso', modelPath: withModel(tmpDir), tmpDir, spawnFn,
+    commandExistsFn: () => true, measureVolumeFn: async () => -20, log: () => {},
+    timeouts: { ffmpegMs: 50 }
+  })
+  await assert.rejects(t.transcribeAudioFile(path.join(tmpDir, 'in.ogg'), {}), /ffmpeg.*sin respuesta/i)
+  assert.strictEqual(killed.length, 1)
+  assert.strictEqual(killed[0].sig, 'SIGKILL')
+})
+
+test('whisper colgado: se mata, falla claro y borra el wav', async () => {
+  const tmpDir = mkTmpDir()
+  const { spawnFn, killed } = hangingSpawn({ hangOn: 'whisper' })
+  const t = createTranscriber({
+    getWhisperBin: () => 'whisper-falso', modelPath: withModel(tmpDir), tmpDir, spawnFn,
+    commandExistsFn: () => true, measureVolumeFn: async () => -20, log: () => {},
+    timeouts: { whisperMs: 50 }
+  })
+  await assert.rejects(t.transcribeAudioFile(path.join(tmpDir, 'in.ogg'), {}), /whisper.*sin respuesta/i)
+  assert.strictEqual(killed.length, 1)
+  assert.deepStrictEqual(fs.readdirSync(tmpDir).filter((f) => f.endsWith('.wav')), [])
+})
+
+test('medición de volumen colgada: se mata y se sigue como volumen desconocido', async () => {
+  const { measureMeanVolume } = require('../main/whisper-transcribe')
+  let killed = false
+  const spawnFn = () => { const p = fakeProc(); p.kill = () => { killed = true }; return p }
+  const v = await measureMeanVolume('/x.ogg', {}, spawnFn, 50)
+  assert.strictEqual(v, null)
+  assert.ok(killed)
+})

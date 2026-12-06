@@ -94,3 +94,39 @@ describe('path-sandbox.isValidSessionId', () => {
     assert.strictEqual(isValidSessionId(null), false)
   })
 })
+
+// Escribir aquí = ejecutar código la próxima vez que arranque un agente
+// (hooks, permisos, comandos de notificación). file-write pide confirmación
+// nativa en main para estas rutas: un script inyectado en una ventana no puede
+// pulsar un diálogo del sistema.
+describe('path-sandbox.isAgentExecConfigPath', () => {
+  const { isAgentExecConfigPath } = require('../main/path-sandbox')
+  const os = require('os')
+  const path = require('path')
+  const H = os.homedir()
+  test('settings y hooks de claude en el home', () => {
+    assert.strictEqual(isAgentExecConfigPath(path.join(H, '.claude', 'settings.json')), true)
+    assert.strictEqual(isAgentExecConfigPath(path.join(H, '.claude', 'settings.local.json')), true)
+    assert.strictEqual(isAgentExecConfigPath(path.join(H, '.claude', 'hooks', 'guard.mjs')), true)
+  })
+  test('settings y hooks de claude dentro de cualquier proyecto', () => {
+    assert.strictEqual(isAgentExecConfigPath('/tmp/proyecto/.claude/settings.json'), true)
+    assert.strictEqual(isAgentExecConfigPath('/tmp/proyecto/.claude/hooks/x.sh'), true)
+  })
+  test('config de codex', () => {
+    assert.strictEqual(isAgentExecConfigPath(path.join(H, '.codex', 'config.toml')), true)
+  })
+  test('mayúsculas: APFS no distingue', () => {
+    assert.strictEqual(isAgentExecConfigPath(path.join(H, '.Claude', 'Settings.JSON')), true)
+  })
+  test('rutas con .. que acaban en settings', () => {
+    assert.strictEqual(isAgentExecConfigPath(path.join(H, '.claude', 'x', '..', 'settings.json')), true)
+  })
+  test('lo demás de .claude no: memoria, CLAUDE.md, transcripts', () => {
+    assert.strictEqual(isAgentExecConfigPath(path.join(H, '.claude', 'CLAUDE.md')), false)
+    assert.strictEqual(isAgentExecConfigPath('/tmp/proyecto/.claude/memory/STATE.md'), false)
+    assert.strictEqual(isAgentExecConfigPath('/tmp/proyecto/notas/settings.json'), false)
+    assert.strictEqual(isAgentExecConfigPath(''), false)
+    assert.strictEqual(isAgentExecConfigPath(null), false)
+  })
+})

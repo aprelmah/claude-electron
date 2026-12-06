@@ -44,15 +44,35 @@ function wavDurationSeconds(wavPath) {
   }
 }
 
-function measureMeanVolume(filePath, env, spawnFn = spawn) {
+// Topes por proceso: un ffmpeg o whisper colgado dejaba la nota de voz colgada
+// para siempre y, como el bridge serializa por chat, también todos los mensajes
+// siguientes de ese chat. whisper es el lento: en este i7 una nota larga tarda
+// minutos, así que su tope es generoso.
+const DEFAULT_TIMEOUTS = Object.freeze({ volumeMs: 60_000, ffmpegMs: 120_000, whisperMs: 600_000 })
+
+// Mata el proceso al vencer el tope y avisa una sola vez. Devuelve la función
+// que lo desarma (llamarla al cerrar el proceso por su cuenta).
+function armKillTimer(proc, ms, onTimeout) {
+  const timer = setTimeout(() => {
+    try { proc.kill('SIGKILL') } catch {}
+    onTimeout()
+  }, ms)
+  return () => clearTimeout(timer)
+}
+
+function measureMeanVolume(filePath, env, spawnFn = spawn, timeoutMs = DEFAULT_TIMEOUTS.volumeMs) {
   return new Promise((resolve) => {
     const ff = spawnFn(FFMPEG_BIN, ['-hide_banner', '-i', filePath, '-af', 'volumedetect', '-f', 'null', '-'], { env })
     let stderr = ''
+    let settled = false
+    // Volumen desconocido (null) no bloquea: se sigue a transcribir.
+    const done = (v) => { if (settled) return; settled = true; disarm(); resolve(v) }
+    const disarm = armKillTimer(ff, timeoutMs, () => done(null))
     ff.stderr.on('data', (d) => { stderr += d.toString() })
-    ff.on('error', () => resolve(null))
+    ff.on('error', () => done(null))
     ff.on('close', () => {
       const m = stderr.match(/mean_volume:\s*(-?[\d.]+)\s*dB/)
-      resolve(m ? parseFloat(m[1]) : null)
+      done(m ? parseFloat(m[1]) : null)
     })
   })
 }
@@ -65,23 +85,31 @@ function createTranscriber({
   spawnFn,
   commandExistsFn,
   measureVolumeFn,
-  log
+  log,
+  timeouts
 } = {}) {
+  const limits = { ...DEFAULT_TIMEOUTS, ...(timeouts || {}) }
   const doSpawn = typeof spawnFn === 'function' ? spawnFn : spawn
   const existsCmd = typeof commandExistsFn === 'function' ? commandExistsFn : commandExists
   const measure = typeof measureVolumeFn === 'function'
     ? measureVolumeFn
-    : (p, env) => measureMeanVolume(p, env, doSpawn)
+    : (p, env) => measureMeanVolume(p, env, doSpawn, limits.volumeMs)
   const trace = typeof log === 'function' ? log : () => {}
 
   function convertToWav(inputPath, wavPath, env) {
     return new Promise((resolve, reject) => {
       const ff = doSpawn(FFMPEG_BIN, ['-y', '-loglevel', 'error', '-i', inputPath, '-ac', '1', '-ar', '16000', '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11', wavPath], { env })
       let ffErr = ''
+      let settled = false
+      const fail = (err) => { if (settled) return; settled = true; disarm(); reject(err) }
+      const disarm = armKillTimer(ff, limits.ffmpegMs, () => fail(new Error(`ffmpeg sin respuesta tras ${Math.round(limits.ffmpegMs / 1000)}s: conversión abortada`)))
       ff.stderr.on('data', (d) => { ffErr += d.toString() })
-      ff.on('error', reject)
+      ff.on('error', fail)
       ff.on('close', (code) => {
-        if (code !== 0) return reject(new Error(`ffmpeg exit ${code}: ${ffErr.slice(-300)}`))
+        if (settled) return
+        if (code !== 0) return fail(new Error(`ffmpeg exit ${code}: ${ffErr.slice(-300)}`))
+        settled = true
+        disarm()
         resolve()
       })
     })
@@ -91,9 +119,15 @@ function createTranscriber({
     return new Promise((resolve, reject) => {
       const wp = doSpawn(whisperBin, ['-m', modelPath, '-l', 'es', '-nt', '-sns', '-nth', '0.3', '--prompt', 'Transcripción en castellano.', '-otxt', '-of', txtBase, '-f', wavPath], { env })
       let wpErr = ''
+      let settled = false
+      const fail = (err) => { if (settled) return; settled = true; disarm(); reject(err) }
+      const disarm = armKillTimer(wp, limits.whisperMs, () => fail(new Error(`whisper sin respuesta tras ${Math.round(limits.whisperMs / 1000)}s: transcripción abortada`)))
       wp.stderr.on('data', (d) => { wpErr += d.toString() })
-      wp.on('error', reject)
+      wp.on('error', fail)
       wp.on('close', (wcode) => {
+        if (settled) return
+        settled = true
+        disarm()
         if (wcode !== 0) return reject(new Error(`whisper-cli exit ${wcode}: ${wpErr.slice(-300)}`))
         try {
           const txtPath = `${txtBase}.txt`
@@ -154,5 +188,6 @@ module.exports = {
   createTranscriber,
   measureMeanVolume,
   WHISPER_HALLUCINATIONS,
-  APPLE_MAX_SECONDS
+  APPLE_MAX_SECONDS,
+  DEFAULT_TIMEOUTS
 }

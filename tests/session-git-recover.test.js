@@ -71,3 +71,25 @@ test('recover: entrada malformada no lanza y devuelve gone', async () => {
   assert.equal(results.length, 1)
   assert.equal(results[0].outcome, 'gone')
 })
+
+test('recover: cada resultado lleva su repo (realCwd) para poder avisar de lo que no se integró', async () => {
+  const repo = initRepo(); const sg = makeSg()
+  const ws = await sg.prepareSessionWorkspace({ realCwd: repo })
+  fs.writeFileSync(path.join(ws.workCwd, 'de-la-sesion.txt'), 'trabajo\n')
+  // El repo real está sucio → no se puede mergear: la rama queda viva.
+  fs.writeFileSync(path.join(repo, 'a-medias.txt'), 'sin commitear\n')
+  const gonePath = path.join(mkTmp('sg-borrado-'), 'no-existe')
+  const results = await sg.recoverOrphanedWorkspaces({
+    entries: [
+      { claudeSessionId: 's1', realCwd: repo, branch: ws.branch, worktreePath: ws.worktreePath, active: true },
+      { claudeSessionId: 's2', realCwd: repo, branch: 'poweragent/session-borrada', worktreePath: gonePath, active: true }
+    ]
+  })
+  const sucio = results.find((r) => r.claudeSessionId === 's1')
+  assert.equal(sucio.outcome, 'dirty-target')
+  assert.equal(sucio.realCwd, repo)
+  assert.equal(sucio.branch, ws.branch)
+  const gone = results.find((r) => r.claudeSessionId === 's2')
+  assert.equal(gone.outcome, 'gone')
+  assert.equal(gone.realCwd, repo)
+})

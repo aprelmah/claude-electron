@@ -1,6 +1,7 @@
 'use strict'
 
 const fs = require('fs')
+const { readCustomTitle } = require('./session-custom-title')
 const os = require('os')
 const path = require('path')
 
@@ -329,7 +330,9 @@ function createSessionListing(opts = {}) {
         }
       }
 
-      const preview = streamFirstUserPreview(fullPath, extractTurnText)
+      // Un custom-title (renombrar, o /rename de Claude Code) manda sobre el
+      // primer prompt; gana el último.
+      const preview = readCustomTitle(fullPath).slice(0, 160) || streamFirstUserPreview(fullPath, extractTurnText)
       const msgCount = streamCountLines(fullPath)
 
       if (idx && cacheKey) {

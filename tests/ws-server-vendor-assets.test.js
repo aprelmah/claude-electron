@@ -8,6 +8,7 @@ const fs = require('fs')
 const os = require('os')
 
 const { createLanWsServer } = require('../main/ws-server')
+const PORTS = require('./helpers/test-ports').forFile(__filename)
 
 function setupClientDir() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-vendor-'))
@@ -21,12 +22,8 @@ function setupClientDir() {
   return tmp
 }
 
-let __portCursor = 54000 + (Math.floor(Math.random() * 3000) & ~1)
 function freePort() {
-  const p = __portCursor
-  __portCursor += 2
-  if (__portCursor > 64000) __portCursor = 54000
-  return Promise.resolve(p)
+  return Promise.resolve(PORTS.next())
 }
 
 function get(host, port, path_) {

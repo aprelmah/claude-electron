@@ -33,10 +33,23 @@ function hashPromptTruncated(prompt) {
   } catch { return '' }
 }
 
-function createHeadlessRunners({ cliMeta, buildRuntimeEnv, commandExists, buildFdLimitCommand, getCwdSync, onAuditEvent }) {
+function createHeadlessRunners({ cliMeta, buildRuntimeEnv, commandExists, buildFdLimitCommand, getCwdSync, onAuditEvent, getDefaultModel }) {
   function _audit(action, details) {
     if (typeof onAuditEvent !== 'function') return
     try { onAuditEvent({ action, ts: Date.now(), ...details }) } catch {}
+  }
+
+  // Suelo de --model para claude (opcional, inyectado): un caller que no pase
+  // modelo saldría sin --model y volvería el gate de contexto 1M. Sin
+  // getDefaultModel, comportamiento de siempre.
+  function defaultClaudeModel() {
+    if (typeof getDefaultModel !== 'function') return ''
+    try {
+      const m = getDefaultModel()
+      return typeof m === 'string' ? m.trim() : ''
+    } catch {
+      return ''
+    }
   }
 
   function runClaudeHeadless({
@@ -60,11 +73,12 @@ function createHeadlessRunners({ cliMeta, buildRuntimeEnv, commandExists, buildF
       securityMode,
       permissionMode
     })
+    const effectiveModel = model || defaultClaudeModel()
     _audit('headless-claude-invoked', {
       cli: 'claude',
       origin: origin || 'unknown',
       sessionId: sessionId || null,
-      model: model || null,
+      model: effectiveModel || null,
       effort: effort || null,
       prompt_hash: hashPromptTruncated(prompt),
       prompt_len: String(prompt || '').length,
@@ -78,8 +92,11 @@ function createHeadlessRunners({ cliMeta, buildRuntimeEnv, commandExists, buildF
       return Promise.reject(new Error(`Claude no disponible (${meta.bin}). Configura ${meta.envVar}.`))
     }
 
+    // `-p` es el flag booleano de print; el prompt va al FINAL, tras `--`.
+    // Pegado a `-p`, un prompt que empezara por «-» («- primero esto») lo
+    // tomaba el parser por una opción → `error: unknown option`.
     const args = [
-      '-p', prompt,
+      '-p',
       '--output-format', 'stream-json',
       '--verbose',
       ...security.args
@@ -91,9 +108,10 @@ function createHeadlessRunners({ cliMeta, buildRuntimeEnv, commandExists, buildF
     // Telegram acababan llamándose "[Sistema: si el usuario pide un archivo…"
     // y eran indistinguibles en el picker.
     if (appendSystemPrompt) args.push('--append-system-prompt', appendSystemPrompt)
-    if (model) args.push('--model', model)
+    if (effectiveModel) args.push('--model', effectiveModel)
     if (effort) args.push('--effort', effort)
     if (sessionId) args.push('--resume', sessionId)
+    args.push('--', prompt)
 
     return new Promise((resolve, reject) => {
       const startedAt = Date.now()
@@ -242,9 +260,12 @@ function createHeadlessRunners({ cliMeta, buildRuntimeEnv, commandExists, buildF
     if (model) baseFlags.push('-m', model)
     if (effort) baseFlags.push('-c', `model_reasoning_effort=${effort}`)
 
+    // Prompt al final tras `--`, por lo mismo que en claude. codex usa clap 4
+    // (clap_builder 4.5.58 en el binario de 0.163.0), que trata `--` como fin
+    // de opciones; su propio error lo sugiere: "use '-- -x'".
     const args = sessionId
-      ? ['exec', 'resume', sessionId, ...baseFlags, effectivePrompt]
-      : ['exec', ...baseFlags, effectivePrompt]
+      ? ['exec', 'resume', sessionId, ...baseFlags, '--', effectivePrompt]
+      : ['exec', ...baseFlags, '--', effectivePrompt]
 
     return new Promise((resolve, reject) => {
       const startedAt = Date.now()

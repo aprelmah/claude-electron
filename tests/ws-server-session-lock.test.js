@@ -9,6 +9,7 @@ const { WebSocket } = require('ws')
 
 const REPO_ROOT = path.resolve(__dirname, '..')
 const { createLanWsServer } = require(path.join(REPO_ROOT, 'main', 'ws-server.js'))
+const PORTS = require('./helpers/test-ports').forFile(__filename)
 
 function mkTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`))
@@ -146,7 +147,7 @@ test('lock por sesión reusable: colisión entre clientes y liberación por desc
   const clientHtmlPath = path.join(base, 'client.html')
   fs.writeFileSync(clientHtmlPath, '<!doctype html><title>test</title>', 'utf8')
 
-  const port = 15000 + Math.floor(Math.random() * 900)
+  const port = PORTS.next()
   const server = buildServer({ port, clientHtmlPath, cwd })
 
   try {
@@ -212,7 +213,7 @@ test('lock stale se libera por timeout si no hay heartbeat', async (t) => {
   const clientHtmlPath = path.join(base, 'client.html')
   fs.writeFileSync(clientHtmlPath, '<!doctype html><title>test</title>', 'utf8')
 
-  const port = 15950 + Math.floor(Math.random() * 300)
+  const port = PORTS.next()
   const server = buildServer({
     port,
     clientHtmlPath,

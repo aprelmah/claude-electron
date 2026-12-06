@@ -3,7 +3,10 @@ const path = require('path')
 const os = require('os')
 const http = require('http')
 const { EventEmitter } = require('events')
-const { runClaudePersona, buildPrompt } = require('./whatsapp-auto-reply')
+const {
+  runClaudePersona, buildPrompt, createAutoReplyGate, runPersonaTurn, resolveReplyModel
+} = require('./whatsapp-auto-reply')
+const { normalizeWaDestination } = require('./wa-destination')
 const { sanitizeChannelText } = require('../main/untrusted-input')
 const { readToken, HEADER_NAME, defaultTokenPath } = require('./whatsapp-auth')
 const {
@@ -135,7 +138,9 @@ function cleanEffort(v) {
 function normalizeConfig(raw) {
   const src = raw && typeof raw === 'object' ? raw : {}
   return {
-    autoReply: src.autoReply !== false,
+    // Falla CERRADO: solo un true explícito enciende el bot. Con `!== false`,
+    // un config.json ausente o ilegible dejaba el bot respondiendo a clientes.
+    autoReply: src.autoReply === true,
     authorizedNumbers: Array.isArray(src.authorizedNumbers) ? src.authorizedNumbers.map(String) : [],
     claudePath: src.claudePath || path.join(os.homedir(), '.local/bin/claude'),
     ownerNumber: src.ownerNumber || '',
@@ -155,8 +160,23 @@ function normalizeConfig(raw) {
   }
 }
 
+// Ausente = instalación sin configurar (bot apagado, sin ruido). Ilegible = algo
+// lo ha roto: el bot queda APAGADO igual, pero se avisa, porque si no Luismi ve
+// el bot en OFF sin saber por qué.
 function loadConfig() {
-  return normalizeConfig(safeRead(CONFIG_PATH) || {})
+  let text
+  try {
+    text = fs.readFileSync(CONFIG_PATH, 'utf-8')
+  } catch (err) {
+    if (err?.code !== 'ENOENT') console.warn('[whatsapp] config.json ilegible (' + (err?.code || err?.message || err) + '): auto-reply APAGADO por seguridad.', CONFIG_PATH)
+    return normalizeConfig({})
+  }
+  try {
+    return normalizeConfig(JSON.parse(text))
+  } catch (err) {
+    console.warn('[whatsapp] config.json con JSON inválido (' + (err?.message || err) + '): auto-reply APAGADO por seguridad.', CONFIG_PATH)
+    return normalizeConfig({})
+  }
 }
 
 function saveConfig(next) {
@@ -253,10 +273,16 @@ function sanitizeAutoReplyText(text) {
   return compact
 }
 
+// Destino → JID, o '' si no es internacional explícito ni un JID completo
+// (regla en wa-destination.js: jamás se asume país). Los llamadores convierten
+// el '' en un error claro; nunca en un envío ni en un chat fantasma.
 function numberToJid(num) {
-  if (!num) return ''
-  if (String(num).includes('@')) return String(num)
-  return `${String(num).replace(/\D/g, '')}@s.whatsapp.net`
+  const dest = normalizeWaDestination(num)
+  return dest.ok ? dest.jid : ''
+}
+
+function destinationError(num) {
+  return normalizeWaDestination(num).error || 'Destino de WhatsApp no válido.'
 }
 
 function mediaUrlFor(mediaPath) {
@@ -409,14 +435,18 @@ function isSafeToResend(err) {
   return SAFE_RESEND_CODES.has(err.code)
 }
 
-function bridgeFetchWithRetry(method, urlPath, body, { retries = 2, delaysMs = [4000, 8000] } = {}) {
+// shouldRetry: se mira DESPUÉS de la espera y antes de reenviar. El reintento es
+// un envío diferido (4-8 s): si en ese hueco Luismi apagó el bot, el mensaje no
+// puede salir igual. fetchFn existe para probarlo sin tocar el bridge.
+function bridgeFetchWithRetry(method, urlPath, body, { retries = 2, delaysMs = [4000, 8000], shouldRetry = null, fetchFn = bridgeFetch } = {}) {
   return (async () => {
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
-        return await bridgeFetch(method, urlPath, body)
+        return await fetchFn(method, urlPath, body)
       } catch (err) {
         if (!isSafeToResend(err) || attempt === retries) throw err
         await new Promise((r) => setTimeout(r, delaysMs[attempt] ?? 8000))
+        if (typeof shouldRetry === 'function' && !shouldRetry()) throw err
       }
     }
   })()
@@ -427,7 +457,10 @@ function markAuthError(err) {
   return err
 }
 
-function createWhatsAppClient({ transcribeAudio, buildRuntimeEnv, onAutoReplySent } = {}) {
+// getDefaultModel (opcional): modelo por defecto del CLI, inyectado por main.js,
+// para la ruta de persona cuando el bot tiene el modelo en "Default".
+// replyGate (opcional): solo para tests; por defecto uno propio.
+function createWhatsAppClient({ transcribeAudio, buildRuntimeEnv, onAutoReplySent, getDefaultModel, replyGate: injectedGate } = {}) {
   const emitter = new EventEmitter()
   let config = loadConfig()
   let chats = new Map() // jid → chat
@@ -452,7 +485,9 @@ function createWhatsAppClient({ transcribeAudio, buildRuntimeEnv, onAutoReplySen
   const queueLenByJid = new Map() // jid → nº mensajes en vuelo+pendientes para ese JID
   let inflightCount = 0
   const inflightWaiters = []
-  let autoReplyEpoch = 0
+  // Época + AbortController del auto-reply: apagar el bot invalida los turnos en
+  // vuelo Y mata el claude que estuviera pensando (ver createAutoReplyGate).
+  const replyGate = injectedGate || createAutoReplyGate()
 
   function emitAutoReplySent(payload) {
     if (typeof onAutoReplySent !== 'function') return
@@ -613,6 +648,15 @@ function createWhatsAppClient({ transcribeAudio, buildRuntimeEnv, onAutoReplySen
     dirty = true
   }
 
+  // Para operaciones que solo LEEN o marcan un chat (modo, leído, historial): un
+  // chat que ya existe se encuentra por su jid tal cual, aunque su servidor no
+  // esté en la lista de envío; lo demás pasa por la regla estricta de destino.
+  function chatKeyFor(jid) {
+    const key = String(jid || '').trim()
+    if (key && chats.has(key)) return key
+    return numberToJid(key)
+  }
+
   function ensureChat(jid) {
     let c = chats.get(jid)
     if (!c) {
@@ -731,7 +775,7 @@ function isAuthorized(jid) {
     // y emitimos un evento que el renderer puede mostrar.
     if (authErrorReported) return
     authErrorReported = true
-    if (config.autoReply !== false) autoReplyEpoch += 1
+    if (config.autoReply === true) replyGate.bump()
     config.autoReply = false
     console.error('[whatsapp] bridge rechaza X-Auth-Token persistentemente; auto-reply desactivado hasta reinicio.', err?.message || err)
     try { emitter.emit('bridge-auth-error', { message: err?.message || 'auth error', at: Date.now() }) } catch {}
@@ -873,7 +917,7 @@ function isAuthorized(jid) {
     // del remitente y flushPending encola UN turno con todo el bloque.
     let batch = pendingByJid.get(jid)
     if (!batch) {
-      batch = { msgs: [], timer: null, epoch: autoReplyEpoch }
+      batch = { msgs: [], timer: null, epoch: replyGate.epoch }
       pendingByJid.set(jid, batch)
     }
     batch.msgs.push(msg)
@@ -886,7 +930,7 @@ function isAuthorized(jid) {
     const chat = chats.get(jid)
     if (!chat) return false
     if (!config.autoReply) return false
-    if (epoch !== autoReplyEpoch) return false
+    if (!replyGate.isCurrent(epoch)) return false
     if (chat.mode !== 'auto') return false
     return true
   }
@@ -972,7 +1016,8 @@ function isAuthorized(jid) {
         prompt: buildGroundedPromptPrefix(cards) + buildPrompt({ displayNumber: chat.displayNumber, history: historyForPrompt, body: promptBody, maxHistory: config.maxHistory }),
         env: runEnv,
         model: config.kbAnswerModel || 'sonnet',
-        timeoutMs: 90_000
+        timeoutMs: 90_000,
+        signal: replyGate.signalFor(epoch)
       })
       if (!canAutoReplyNow(jid, epoch)) { audit.mode = 'cancelado'; return 'cancelado' }
       const verdict = verifyGroundedReply(raw, ids)
@@ -1017,7 +1062,8 @@ function isAuthorized(jid) {
         prompt: buildSelectorPrompt({ index: kbIndex, message: promptBody, history: historyForPrompt }),
         env: runEnv,
         model: 'haiku',
-        timeoutMs: 30_000
+        timeoutMs: 30_000,
+        signal: replyGate.signalFor(epoch)
       })
       const sel = parseSelectorResponse(selRaw, kbIndex.map((e) => e.id))
       audit.selector = sel
@@ -1042,7 +1088,8 @@ function isAuthorized(jid) {
           prompt: buildPrompt({ displayNumber: chat.displayNumber, history: historyForPrompt, body: promptBody, maxHistory: config.maxHistory }),
           env: runEnv,
           model: config.model || 'haiku',
-          effort: config.effort || ''
+          effort: config.effort || '',
+          signal: replyGate.signalFor(epoch)
         })
         if (!canAutoReplyNow(jid, epoch)) { audit.mode = 'cancelado'; return }
         const safe = sanitizeAutoReplyText(text)
@@ -1068,7 +1115,8 @@ function isAuthorized(jid) {
           prompt: buildPrompt({ displayNumber: chat.displayNumber, history: historyForPrompt, body: promptBody, maxHistory: config.maxHistory }),
           env: runEnv,
           model: config.model || 'haiku',
-          effort: config.effort || ''
+          effort: config.effort || '',
+          signal: replyGate.signalFor(epoch)
         })
         if (!canAutoReplyNow(jid, epoch)) { audit.mode = 'cancelado'; return }
         const safe = sanitizeAutoReplyText(text)
@@ -1094,6 +1142,14 @@ function isAuthorized(jid) {
         await escalateToHuman(jid, chat, 'kb-ninguna')
       }
     } catch (err) {
+      // Abort nuestro (BOT OFF mató al claude en vuelo): es una cancelación, no
+      // un fallo. Ni aviso al cliente ni chat a manual 10 min por un "error"
+      // que no ha ocurrido — al volver a encender el bot, el chat sigue en auto.
+      if (err?.name === 'AbortError' && !canAutoReplyNow(jid, epoch)) {
+        audit.mode = 'cancelado'
+        audit.reason = 'bot-off'
+        return
+      }
       console.error('[whatsapp] KB error:', err?.message || err)
       audit.mode = 'kb-escalado'
       audit.reason = 'error:' + (err?.message || String(err)).slice(0, 120)
@@ -1184,8 +1240,10 @@ function isAuthorized(jid) {
       }
     }
 
-    try {
-      const text = await runClaudePersona({
+    // La lógica del turno (incluido el kill switch antes del fallback) vive en
+    // runPersonaTurn (whatsapp-auto-reply.js), probada sin bridge ni claude.
+    await runPersonaTurn({
+      generate: () => runClaudePersona({
         claudeBin,
         systemPrompt: personaText || 'Eres el asistente de Luismi por WhatsApp. Castellano de España, frases cortas.',
         prompt: buildPrompt({
@@ -1201,55 +1259,29 @@ function isAuthorized(jid) {
           maxHistory: config.maxHistory
         }),
         env: typeof buildRuntimeEnv === 'function' ? buildRuntimeEnv() : process.env,
-        model: config.model || '',
-        effort: config.effort || ''
-      })
-      if (!canAutoReplyNow(jid, epoch)) return
-      const safeReply = sanitizeAutoReplyText(text)
-      if (!safeReply) {
-        console.warn('[whatsapp] auto-reply bloqueado por tono agresivo; se usa fallback y se pasa a manual')
+        // Con el modelo en "Default" salía SIN --model y volvía el gate 1M.
+        model: resolveReplyModel(config.model, getDefaultModel),
+        effort: config.effort || '',
+        signal: replyGate.signalFor(epoch)
+      }),
+      canReply: () => canAutoReplyNow(jid, epoch),
+      sanitize: sanitizeAutoReplyText,
+      onToxic: () => {
         chat.mode = 'manual'
         markDirty()
         emitter.emit('chat-updated', summarizeChat(jid))
-        const sent = await sendText(jid, AUTO_REPLY_FALLBACK_TEXT, { changeModeToManual: false, internal: true, source: 'claude' })
-        emitAutoReplySent({
-          jid,
-          ok: !!sent?.ok,
-          mode: 'fallback',
-          reason: 'sanitize',
-          text: AUTO_REPLY_FALLBACK_TEXT,
-          error: sent?.error || ''
-        })
-        return
-      }
-      const sent = await sendText(jid, safeReply, { changeModeToManual: false, internal: true, source: 'claude' })
-      emitAutoReplySent({
-        jid,
-        ok: !!sent?.ok,
-        mode: 'reply',
-        text: safeReply,
-        error: sent?.error || ''
-      })
-    } catch (err) {
-      console.error('[whatsapp] auto-reply error:', err?.message || err)
-      // Fallback defensivo: evita que el cliente se quede sin respuesta si falla Claude.
-      try {
-        const sent = await sendText(jid, AUTO_REPLY_FALLBACK_TEXT, { changeModeToManual: false, internal: true, source: 'claude' })
-        emitAutoReplySent({
-          jid,
-          ok: !!sent?.ok,
-          mode: 'fallback',
-          reason: 'error',
-          text: AUTO_REPLY_FALLBACK_TEXT,
-          error: sent?.error || (err?.message || String(err))
-        })
-      } catch {}
-    }
+      },
+      send: (text) => sendText(jid, text, { changeModeToManual: false, internal: true, source: 'claude' }),
+      emit: (payload) => emitAutoReplySent({ jid, ...payload }),
+      fallbackText: AUTO_REPLY_FALLBACK_TEXT
+    })
   }
 
   async function sendText(jid, text, opts = {}) {
     const { changeModeToManual = true, internal = false, source = 'luismi', quotedId = null } = opts
     const targetJid = numberToJid(jid)
+    // Destino no internacional: error claro y NADA hacia el bridge.
+    if (!targetJid) return { ok: false, error: destinationError(jid) }
     try {
       const payload = { to: targetJid, message: text }
       if (quotedId) payload.quotedId = quotedId
@@ -1264,8 +1296,14 @@ function isAuthorized(jid) {
       if (internal) {
         try { emitter.emit('auto-reply-typing', { jid: targetJid }) } catch {}
       }
+      // El reintento de los envíos del bot solo sigue si el bot sigue encendido
+      // en la misma época (no se mira el modo del chat: la escalada lo pasa a
+      // manual justo antes de mandar su aviso, y ese aviso sí debe salir).
+      const sendEpoch = replyGate.epoch
       const res = internal
-        ? await bridgeFetchWithRetry('POST', '/send/text', payload)
+        ? await bridgeFetchWithRetry('POST', '/send/text', payload, {
+          shouldRetry: () => config.autoReply === true && replyGate.isCurrent(sendEpoch)
+        })
         : await bridgeFetch('POST', '/send/text', payload)
       const chat = ensureChat(targetJid)
       const msg = {
@@ -1292,6 +1330,7 @@ function isAuthorized(jid) {
 
   async function sendMedia(jid, filePath, kind, extras = {}) {
     const targetJid = numberToJid(jid)
+    if (!targetJid) return { ok: false, error: destinationError(jid) }
     let endpoint = ''
     let payload = { to: targetJid }
     const input = String(filePath || '')
@@ -1355,6 +1394,7 @@ function isAuthorized(jid) {
   async function requestPhone(jid, opts = {}) {
     const { changeModeToManual = true } = opts || {}
     const targetJid = numberToJid(jid)
+    if (!targetJid) return { ok: false, error: destinationError(jid) }
     try {
       const res = await bridgeFetch('POST', '/send/request-phone', { to: targetJid })
       const chat = ensureChat(targetJid)
@@ -1397,7 +1437,9 @@ function isAuthorized(jid) {
   }
 
   function setMode(jid, mode) {
-    const targetJid = numberToJid(jid)
+    const targetJid = chatKeyFor(jid)
+    // Sin esto, un número suelto creaba un chat fantasma con jid ''.
+    if (!targetJid) return { ok: false, error: destinationError(jid) }
     const chat = ensureChat(targetJid)
 
     if (isGroupJid(targetJid)) {
@@ -1456,7 +1498,8 @@ function isAuthorized(jid) {
   }
 
   function markRead(jid) {
-    const targetJid = numberToJid(jid)
+    const targetJid = chatKeyFor(jid)
+    if (!targetJid) return { ok: false, error: destinationError(jid) }
     const chat = ensureChat(targetJid)
     chat.unread = 0
     markDirty()
@@ -1489,7 +1532,7 @@ function isAuthorized(jid) {
   }
 
   function getHistory(jid, { limit = 100 } = {}) {
-    const targetJid = numberToJid(jid)
+    const targetJid = chatKeyFor(jid)
     const chat = chats.get(targetJid)
     if (!chat) return []
     const list = chat.history.slice(-limit)
@@ -1533,13 +1576,15 @@ function isAuthorized(jid) {
   }
 
   function updateConfig(next) {
-    const prevAutoReply = config.autoReply !== false
+    const prevAutoReply = config.autoReply === true
     // Merge sobre la config EN MEMORIA, no sobre la del disco. handleBridgeAuthError
     // apaga autoReply solo en memoria; con el merge desde disco, guardar cualquier
     // cosa del modal (modelo, persona, allowlist) resucitaba el bot.
     config = saveConfig({ ...config, ...(next || {}) })
-    const nextAutoReply = config.autoReply !== false
-    if (prevAutoReply && !nextAutoReply) autoReplyEpoch += 1
+    const nextAutoReply = config.autoReply === true
+    // BOT OFF: sube la época y aborta el claude en curso (antes solo subía la
+    // época y el hijo seguía vivo hasta acabar, con su fallback incluido).
+    if (prevAutoReply && !nextAutoReply) replyGate.bump()
     // Si el operador vuelve a encender el bot, el kill switch de auth tiene que
     // poder dispararse otra vez; si no, authErrorReported lo deja mudo para siempre.
     if (!prevAutoReply && nextAutoReply) authErrorReported = false
@@ -1676,6 +1721,9 @@ module.exports = {
     ESCALATION_REASONS,
     nextAggregateSilenceMs,
     AGGREGATE_SILENCE_MIN_MS,
-    AGGREGATE_SILENCE_MAX_MS
+    AGGREGATE_SILENCE_MAX_MS,
+    normalizeConfig,
+    loadConfig,
+    numberToJid
   }
 }

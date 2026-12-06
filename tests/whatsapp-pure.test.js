@@ -224,17 +224,26 @@ describe('messageSignature', () => {
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 5. numberToJid — BLOQUEADO (no exportada)
+// 5. numberToJid — exportada vía __private (2026-12). Los casos de antes
+// ('34666123456' → JID sin prefijo) eran justo el bug: hoy solo vale el
+// internacional explícito o un JID completo. Batería completa en
+// tests/wa-destination.test.js.
 // ─────────────────────────────────────────────────────────────────────────────
 describe('numberToJid', () => {
-  test.skip('pending export — whatsapp-client.js:143', () => {
-    // Casos:
-    //   - '34666123456'           →  '34666123456@s.whatsapp.net'
-    //   - '+34 666 123 456'       →  '34666123456@s.whatsapp.net'
-    //   - '34-666-123-456'        →  '34666123456@s.whatsapp.net'
-    //   - '34666123456@s.whatsapp.net' → idempotente (devuelve tal cual)
-    //   - '12345@lid'             →  idempotente (incluye '@', no se transforma)
-    //   - ''                      →  ''
-    //   - null / undefined        →  ''
+  const { numberToJid } = require(path.join(REPO_ROOT, 'whatsapp', 'whatsapp-client.js')).__private
+
+  test('internacional explícito → JID; JID completo → tal cual', () => {
+    assert.strictEqual(numberToJid('+34 666 123 456'), '34666123456@s.whatsapp.net')
+    assert.strictEqual(numberToJid('0034666123456'), '34666123456@s.whatsapp.net')
+    assert.strictEqual(numberToJid('34666123456@s.whatsapp.net'), '34666123456@s.whatsapp.net')
+    assert.strictEqual(numberToJid('12345@lid'), '12345@lid')
+  })
+
+  test('sin prefijo, vacío o null → "" (no se asume país)', () => {
+    assert.strictEqual(numberToJid('34666123456'), '')
+    assert.strictEqual(numberToJid('34-666-123-456'), '')
+    assert.strictEqual(numberToJid(''), '')
+    assert.strictEqual(numberToJid(null), '')
+    assert.strictEqual(numberToJid(undefined), '')
   })
 })

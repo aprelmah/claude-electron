@@ -181,22 +181,6 @@ function pickHotNodeIds (nodes) {
   return new Set(picked.map((n) => n.id))
 }
 
-const BINARY_EXTS = new Set([
-  'jpg','jpeg','png','gif','webp','bmp','ico','tif','tiff','svgz',
-  'pdf','zip','tar','gz','tgz','rar','7z','bz2','xz',
-  'mp3','wav','m4a','ogg','flac','aac',
-  'mp4','mov','webm','mkv','avi','wmv',
-  'exe','dmg','app','pkg','deb','rpm',
-  'woff','woff2','ttf','otf','eot',
-  'so','dylib','dll','class','jar','o','a',
-  'sqlite','db','bin'
-])
-
-function isLikelyBinaryByExt (filePath) {
-  const ext = (filePath.split('.').pop() || '').toLowerCase()
-  return BINARY_EXTS.has(ext)
-}
-
 // Context menu
 let graphCtxMenuOpen = false
 let graphCtxMenuCloseHandler = null
@@ -232,7 +216,7 @@ function showGraphContextMenu (node, x, y) {
     openItem.addEventListener('click', (e) => {
       e.stopPropagation()
       closeGraphContextMenu()
-      openGraphFileModal(node)
+      openGraphNodeInViewer(node)
     })
     menu.appendChild(openItem)
   } else {
@@ -266,65 +250,39 @@ function showGraphContextMenu (node, x, y) {
   }, 0)
 }
 
-// File modal
-let graphFileModalState = { path: null, originalText: null, editable: false }
+// Modal de aviso. "Abrir" delega en el visor de la app (canal viewer-open, el
+// mismo que usa la ventana principal). Antes llamaba a window.api.fileRead, que
+// el preload de esta ventana nunca expuso: el modal se quedaba en "Cargando…"
+// para siempre. El visor ya lee, edita y distingue binarios, así que aquí el
+// modal solo queda para decir POR QUÉ no se pudo abrir.
+async function openGraphNodeInViewer (node) {
+  if (!node || !node.path) return
+  let res
+  try {
+    res = await window.api.openViewerWindow(node.path)
+  } catch (err) {
+    res = { ok: false, error: err?.message || String(err) }
+  }
+  if (res && res.ok) return
+  showGraphFileNotice(node, 'No se pudo abrir: ' + (res?.error || 'error desconocido'))
+}
 
-async function openGraphFileModal (node) {
-  try { console.log('[graph-modal] open', { path: node?.path }) } catch {}
+function showGraphFileNotice (node, message) {
   const modal = document.getElementById('graph-file-modal')
-  const title = document.getElementById('graph-file-modal-title')
-  const sub = document.getElementById('graph-file-modal-sub')
+  if (!modal) { try { console.warn('[graph-modal] missing #graph-file-modal element', message) } catch {}; return }
+  document.getElementById('graph-file-modal-title').textContent = node.label || node.path.split('/').pop()
+  document.getElementById('graph-file-modal-sub').textContent = node.path
+  document.getElementById('graph-file-modal-status').textContent = ''
   const textarea = document.getElementById('graph-file-modal-textarea')
-  const notice = document.getElementById('graph-file-modal-notice')
-  const saveBtn = document.getElementById('graph-file-modal-save')
-  const statusEl = document.getElementById('graph-file-modal-status')
-  if (!modal) { try { console.warn('[graph-modal] missing #graph-file-modal element') } catch {}; return }
-  if (!node || !node.path) { try { console.warn('[graph-modal] node has no path', node) } catch {}; return }
-
-  title.textContent = node.label || node.path.split('/').pop()
-  sub.textContent = node.path
-  statusEl.textContent = ''
   textarea.value = ''
-  notice.textContent = ''
-
-  graphFileModalState = { path: node.path, originalText: null, editable: false }
-
-  if (isLikelyBinaryByExt(node.path)) {
-    textarea.classList.add('hidden')
-    notice.textContent = 'No editable (archivo binario)'
-    notice.classList.remove('hidden')
-    saveBtn.disabled = true
-    modal.classList.remove('hidden')
-    modal.style.display = 'flex'
-    return
-  }
-
-  textarea.classList.remove('hidden')
-  notice.classList.add('hidden')
-  textarea.value = 'Cargando…'
-  textarea.disabled = true
-  saveBtn.disabled = true
+  textarea.classList.add('hidden')
+  const notice = document.getElementById('graph-file-modal-notice')
+  notice.textContent = message
+  notice.classList.remove('hidden')
+  // Sin fileWrite en esta ventana no hay nada que guardar.
+  document.getElementById('graph-file-modal-save').classList.add('hidden')
   modal.classList.remove('hidden')
-
-  const res = await window.api.fileRead(node.path)
-  if (!res || !res.ok) {
-    textarea.classList.add('hidden')
-    notice.textContent = 'No editable: ' + (res?.error || 'no se pudo leer')
-    notice.classList.remove('hidden')
-    return
-  }
-  if (res.kind === 'image' || res.kind === 'binary') {
-    textarea.classList.add('hidden')
-    notice.textContent = 'No editable (' + res.kind + ')'
-    notice.classList.remove('hidden')
-    return
-  }
-
-  textarea.disabled = false
-  textarea.value = res.text || ''
-  saveBtn.disabled = false
-  graphFileModalState.originalText = res.text || ''
-  graphFileModalState.editable = true
+  modal.style.display = 'flex'
 }
 
 function closeGraphFileModal () {
@@ -332,31 +290,11 @@ function closeGraphFileModal () {
   if (!modal) return
   modal.classList.add('hidden')
   modal.style.display = ''
-  graphFileModalState = { path: null, originalText: null, editable: false }
 }
 
 document.getElementById('graph-file-modal-close')?.addEventListener('click', closeGraphFileModal)
 document.getElementById('graph-file-modal-cancel')?.addEventListener('click', closeGraphFileModal)
 document.querySelector('#graph-file-modal .modal-backdrop')?.addEventListener('click', closeGraphFileModal)
-document.getElementById('graph-file-modal-save')?.addEventListener('click', async () => {
-  if (!graphFileModalState.editable || !graphFileModalState.path) return
-  const textarea = document.getElementById('graph-file-modal-textarea')
-  const statusEl = document.getElementById('graph-file-modal-status')
-  const saveBtn = document.getElementById('graph-file-modal-save')
-  const content = textarea.value
-  saveBtn.disabled = true
-  statusEl.textContent = 'Guardando…'
-  const res = await window.api.fileWrite(graphFileModalState.path, content)
-  if (res && res.ok) {
-    graphFileModalState.originalText = content
-    statusEl.textContent = '✓ Guardado'
-    saveBtn.disabled = false
-    setTimeout(() => { statusEl.textContent = '' }, 2000)
-  } else {
-    statusEl.textContent = '✗ ' + (res?.error || 'error')
-    saveBtn.disabled = false
-  }
-})
 
 // Search counter helper (refreshed by buildControls; updated externally via runSearch)
 let refreshSearchCount = (_idx, _total) => {}
@@ -621,7 +559,15 @@ function shortenCwdPath(p, max = 36) {
 }
 
 async function bootstrapGraphWindow () {
-  let data = await window.api.getGraphWindowData()
+  let data
+  try {
+    data = await window.api.getGraphWindowData()
+  } catch (err) {
+    // Sin esto la ventana se quedaba en "Cargando grafo…" sin decir nada.
+    const loadingEl = document.getElementById('loading')
+    if (loadingEl) loadingEl.textContent = 'Error cargando grafo: ' + (err?.message || err)
+    return
+  }
   const needsFetch = !!(data && data.selfFetch) ||
     !data ||
     (!Array.isArray(data.nodes) || data.nodes.length === 0)
@@ -631,7 +577,9 @@ async function bootstrapGraphWindow () {
       if (loadingEl) loadingEl.textContent = 'Calculando grafo del proyecto…'
     } catch {}
     try {
-      const fetched = await window.api.fetchGraph(data?.cwd || null)
+      // El preload calcula la carpeta de ESTA ventana (data.cwd), no la de la
+      // ventana activa; por eso no se le pasa ruta.
+      const fetched = await window.api.fetchGraph()
       if (fetched && fetched.ok) {
         data = {
           ...(data || {}),

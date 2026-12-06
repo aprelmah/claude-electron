@@ -299,8 +299,55 @@ async function ensureGroupIdentity(jid) {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
 
+// >>> wa-destination (COPIA de whatsapp/wa-destination.js: el bridge corre desde
+// ~/.claude/whatsapp-bridge/ sin acceso al repo. tests/wa-destination.test.js vigila que se comporte igual.)
+function normalizeWaDestination(input) {
+  const raw = String(input == null ? '' : input).trim();
+  const shown = raw.length > 40 ? `${raw.slice(0, 40)}…` : raw;
+  if (!raw) return { ok: false, error: 'Destino de WhatsApp vacío.' };
+  if (raw.indexOf('@') !== -1) {
+    const at = raw.indexOf('@');
+    const local = raw.slice(0, at);
+    const server = raw.slice(at + 1).toLowerCase();
+    let rx = null;
+    switch (server) {
+      case 's.whatsapp.net':
+      case 'c.us': rx = /^[1-9]\d{7,14}(:\d+)?$/; break;
+      case 'g.us': rx = /^\d+(-\d+)?$/; break;
+      case 'lid':
+      case 'hosted.lid': rx = /^\d+(:\d+)?$/; break;
+      default: rx = null;
+    }
+    if (!rx || !rx.test(local)) {
+      return { ok: false, error: `Destino de WhatsApp no válido: «${shown}» no es un JID reconocido (…@s.whatsapp.net, …@c.us, …@g.us o …@lid con número internacional completo).` };
+    }
+    return { ok: true, jid: raw };
+  }
+  const compact = raw.replace(/[\s.()-]/g, '');
+  let digits = '';
+  if (compact.charAt(0) === '+') digits = compact.slice(1);
+  else if (compact.slice(0, 2) === '00') digits = compact.slice(2);
+  else {
+    return { ok: false, error: `Destino de WhatsApp sin prefijo internacional: «${shown}». Escríbelo como +<país><número> o 00<país><número>; no se asume ningún país.` };
+  }
+  if (!/^[1-9]\d*$/.test(digits)) {
+    return { ok: false, error: `Destino de WhatsApp no válido: «${shown}». Tras el + o el 00 solo van dígitos y el código de país no empieza por 0.` };
+  }
+  if (digits.length < 8 || digits.length > 15) {
+    return { ok: false, error: `Destino de WhatsApp no válido: «${shown}» tiene ${digits.length} dígitos; un número internacional (E.164) tiene entre 8 y 15.` };
+  }
+  return { ok: true, jid: `${digits}@s.whatsapp.net` };
+}
+// <<< wa-destination
+
+// Antes: cualquier cosa sin '@' recibía '@s.whatsapp.net' detrás, así que un
+// local de 9 dígitos se mandaba a otro país. Ahora un destino no internacional
+// lanza y el catch de cada endpoint lo devuelve como error (sin enviar nada;
+// en /send/text lanza antes del humanize, así que ni el "escribiendo…" sale).
 function toJid(to) {
-  return to.includes('@') ? to : `${to}@s.whatsapp.net`;
+  const dest = normalizeWaDestination(to);
+  if (!dest.ok) throw new Error(dest.error);
+  return dest.jid;
 }
 
 async function saveMedia(msg, ext) {

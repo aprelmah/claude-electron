@@ -44,24 +44,30 @@ function valueAfter(args, flag) {
   return i >= 0 ? args[i + 1] : undefined
 }
 
+// El prompt va el último, tras `--` (ya no pegado a -p: un prompt que empezara
+// por «-» rompía el parser — headless-prompt-dash.test.js).
+function promptOf(args) {
+  return args[args.length - 2] === '--' ? args[args.length - 1] : undefined
+}
+
 const HINT = '[Sistema: busca el archivo con find…]'
 
 describe('la instrucción de la app no contamina el prompt del usuario', () => {
-  test('claude: el hint va en --append-system-prompt, no en -p', async () => {
+  test('claude: el hint va en --append-system-prompt, no en el prompt', async () => {
     const args = await argsFor('claude', { prompt: 'dame el reporte de ayer', appendSystemPrompt: HINT })
-    assert.strictEqual(valueAfter(args, '-p'), 'dame el reporte de ayer')
+    assert.strictEqual(promptOf(args), 'dame el reporte de ayer')
     assert.strictEqual(valueAfter(args, '--append-system-prompt'), HINT)
   })
 
-  test('claude: el título saldrá del mensaje real — el -p no contiene "[Sistema:"', async () => {
+  test('claude: el título saldrá del mensaje real — el prompt no contiene "[Sistema:"', async () => {
     const args = await argsFor('claude', { prompt: 'dame el reporte de ayer', appendSystemPrompt: HINT })
-    assert.ok(!String(valueAfter(args, '-p')).includes('[Sistema:'))
+    assert.ok(!String(promptOf(args)).includes('[Sistema:'))
   })
 
   test('claude: sin hint no se añade el flag', async () => {
     const args = await argsFor('claude', { prompt: 'hola' })
     assert.ok(!args.includes('--append-system-prompt'))
-    assert.strictEqual(valueAfter(args, '-p'), 'hola')
+    assert.strictEqual(promptOf(args), 'hola')
   })
 
   test('codex: no tiene ese flag, así que sí lo antepone al prompt', async () => {

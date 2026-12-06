@@ -1,6 +1,7 @@
 'use strict'
 
 const fs = require('fs')
+const { readCustomTitle } = require('./session-custom-title')
 const os = require('os')
 const path = require('path')
 
@@ -78,18 +79,22 @@ function createClaudeSessionCache({
     // El título viene del primer turno de usuario y suele ser estable.
     // Si el archivo solo crece (append), evitamos releer todo el JSONL.
     if (cached && cached.title && Number(stat.size || 0) > Number(cached.size || 0)) {
+      // Lo añadido puede traer un título nuevo (renombrar desde la app o el
+      // /rename de Claude Code): se mira SOLO lo crecido.
+      const appended = readCustomTitle(file, { fromByte: Number(cached.size || 0) })
       rememberClaudeSessionTitle(file, {
-        title: cached.title,
+        title: appended ? clipText(appended) : cached.title,
         statKey: nextStatKey,
         mtimeMs: Number(stat.mtimeMs || 0),
         size: Number(stat.size || 0)
       })
       if (PERF) { const dt = Date.now() - _perfT0; if (dt > 5) console.log(`[PERF meta] readClaudeSessionTitle=${dt}ms (cached-append)`) }
-      return { title: cached.title || '', path: file, statKey: nextStatKey }
+      return { title: appended ? clipText(appended) : (cached.title || ''), path: file, statKey: nextStatKey }
     }
 
-    let title = ''
-    try {
+    // Un custom-title (el último) manda sobre el primer prompt.
+    let title = clipText(readCustomTitle(file) || '')
+    if (!title) try {
       const raw = fs.readFileSync(file, 'utf-8')
       for (const line of raw.split('\n')) {
         if (!line.trim()) continue

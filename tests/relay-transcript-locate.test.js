@@ -188,3 +188,27 @@ test('offset a mitad de línea sí descarta la línea partida', () => {
   const r = h.extractAssistantTextFromTranscript(p, size - 10, 0)
   assert.strictEqual(r.text, 'respuesta NUEVA', 'descarta el resto partido y lee la nueva')
 })
+
+// Regla dura: un sessionId ADIVINADO no se persiste. El relay de Telegram,
+// con el id vacío (o con un id cuyo fichero aún no existe), caía al .jsonl más
+// reciente del proyecto —de OTRA conversación si estaba activa— y lo guardaba
+// en la sesión. Con exact:true, o el fichero de ESE id, o nada.
+test('exact: id sin fichero → null, nunca el más reciente de otra conversación', () => {
+  const root = tmpRoot()
+  const h = makeHelpers(root)
+  const realDir = path.join(root, '-Users-isabel-Desktop-turbo-e')
+  writeTranscript(realDir, 'otra-conversacion', [turn('respuesta ajena', 'end_turn')])
+  assert.strictEqual(h.findRelayTranscript({ sessionId: SID, cwds: [REAL], exact: true }), null)
+  assert.strictEqual(h.findRelayTranscript({ sessionId: null, cwds: [REAL], exact: true }), null)
+  // Sin exact se conserva el comportamiento de siempre (lo usan voz y otros).
+  assert.ok(h.findRelayTranscript({ sessionId: null, cwds: [REAL] }))
+})
+
+test('exact: con el fichero de ese id, lo encuentra igual que siempre', () => {
+  const root = tmpRoot()
+  const h = makeHelpers(root)
+  const realDir = path.join(root, '-Users-isabel-Desktop-turbo-e')
+  const expected = writeTranscript(realDir, SID, [turn('Hola', 'end_turn')])
+  writeTranscript(realDir, 'otra-conversacion', [turn('respuesta ajena', 'end_turn')])
+  assert.strictEqual(h.findRelayTranscript({ sessionId: SID, cwds: [REAL], exact: true }).filePath, expected)
+})

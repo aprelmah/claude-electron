@@ -7,7 +7,7 @@ contextBridge.exposeInMainWorld('api', {
   startPty: (cols, rows, cwd, opts) => ipcRenderer.invoke('pty-start', { cols, rows, cwd, cli: opts?.cli, sessionId: opts?.sessionId }),
   writePty: (data) => ipcRenderer.send('pty-input', data),
   resizePty: (cols, rows) => ipcRenderer.send('pty-resize', { cols, rows }),
-  restartPty: (cwd, cols, rows) => ipcRenderer.invoke('pty-restart', { cwd, cols, rows }),
+  restartPty: (cwd, cols, rows, opts) => ipcRenderer.invoke('pty-restart', { cwd, cols, rows, resume: !!opts?.resume }),
   ptyCwd: () => ipcRenderer.invoke('pty-cwd'),
   onPtyData: (cb) => ipcRenderer.on('pty-data', (_, d) => cb(d)),
   onPtyExit: (cb) => ipcRenderer.on('pty-exit', () => cb()),
@@ -32,7 +32,7 @@ contextBridge.exposeInMainWorld('api', {
 
   listSessions: (cwd, cli) => ipcRenderer.invoke('list-sessions', cwd, cli),
   searchSessionContent: (cwd, query) => ipcRenderer.invoke('search-session-content', cwd, query),
-  deleteSession: (cwd, sessionId) => ipcRenderer.invoke('delete-session', { cwd, sessionId }),
+  deleteSession: (cwd, sessionId, filePath) => ipcRenderer.invoke('delete-session', { cwd, sessionId, filePath }),
   updateSessionTitle: (cwd, sessionId, title) => ipcRenderer.invoke('update-session-title', { cwd, sessionId, title }),
   resumeSession: (sessionId, cwd, cols, rows, cli) => ipcRenderer.invoke('resume-session', { sessionId, cwd, cols, rows, cli }),
 
@@ -97,6 +97,7 @@ contextBridge.exposeInMainWorld('api', {
   wsServerCreateSessionInvite: (payload) => ipcRenderer.invoke('ws-server:create-session-invite', payload || {}),
   lanTunnelStart: () => ipcRenderer.invoke('lan-tunnel:start'),
   lanTunnelStop: () => ipcRenderer.invoke('lan-tunnel:stop'),
+  lanAccessRevokeAll: () => ipcRenderer.invoke('lan-access:revoke-all'),
   getPendingProposal: () => ipcRenderer.invoke('proposal:get-pending'),
   proposalApprove: (id) => ipcRenderer.invoke('proposal:approve', { id }),
   proposalReject: (id) => ipcRenderer.invoke('proposal:reject', { id }),

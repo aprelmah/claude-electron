@@ -10,6 +10,7 @@ const { WebSocket } = require('ws')
 const REPO_ROOT = path.resolve(__dirname, '..')
 const { createLanWsServer } = require(path.join(REPO_ROOT, 'main', 'ws-server.js'))
 const ptyModule = require('node-pty')
+const PORTS = require('./helpers/test-ports').forFile(__filename)
 
 function mkTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`))
@@ -195,7 +196,7 @@ test('LAN + sessionGit: el PTY se spawnea con el workCwd del workspace', async (
   const restorePty = installFakePty(capturedSpawns)
   const sessionGit = makeFakeSessionGit(workCwd)
 
-  const port = 16900 + Math.floor(Math.random() * 200)
+  const port = PORTS.next()
   const server = buildServer({ clientHtmlPath, cwd, sessionGit })
   try {
     if (!(await tryStart(server, port, clientHtmlPath, t))) { restorePty(); return }
@@ -229,7 +230,7 @@ test('LAN + sessionGit: closeSession finaliza el workspace exactamente una vez',
   const sessionGit = makeFakeSessionGit(workCwd)
   const sessionGitMap = makeFakeSessionGitMap(sessionGit.calls)
 
-  const port = 17200 + Math.floor(Math.random() * 200)
+  const port = PORTS.next()
   const server = buildServer({ clientHtmlPath, cwd, sessionGit, sessionGitMap })
   try {
     if (!(await tryStart(server, port, clientHtmlPath, t))) { restorePty(); return }
@@ -271,7 +272,7 @@ test('LAN + sessionGit: resume copia el transcript al worktree (conexión y hot-
   const restorePty = installFakePty(capturedSpawns)
   const sessionGit = makeFakeSessionGit(workCwd)
 
-  const port = 17700 + Math.floor(Math.random() * 200)
+  const port = PORTS.next()
   const server = buildServer({ clientHtmlPath, cwd, sessionGit })
   try {
     if (!(await tryStart(server, port, clientHtmlPath, t))) { restorePty(); return }
@@ -312,7 +313,7 @@ test('LAN + sessionGit: sin gitWorkspace no se copia transcript al resumir', asy
   const restorePty = installFakePty(capturedSpawns)
   const sessionGit = makeFakeSessionGit(workCwd, { prepareReturnsNull: true })
 
-  const port = 17900 + Math.floor(Math.random() * 200)
+  const port = PORTS.next()
   const server = buildServer({ clientHtmlPath, cwd, sessionGit })
   try {
     if (!(await tryStart(server, port, clientHtmlPath, t))) { restorePty(); return }
@@ -342,7 +343,7 @@ test('LAN sin sessionGit: comportamiento idéntico, el PTY usa el cwd real', asy
   const capturedSpawns = []
   const restorePty = installFakePty(capturedSpawns)
 
-  const port = 17500 + Math.floor(Math.random() * 200)
+  const port = PORTS.next()
   const server = buildServer({ clientHtmlPath, cwd }) // sin sessionGit
   try {
     if (!(await tryStart(server, port, clientHtmlPath, t))) { restorePty(); return }

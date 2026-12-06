@@ -1,4 +1,5 @@
 const fs = require('fs')
+const http = require('http')
 const https = require('https')
 const path = require('path')
 const os = require('os')
@@ -52,6 +53,70 @@ function createAbortError() {
   const err = new Error('Request aborted')
   err.name = 'AbortError'
   return err
+}
+
+// Plazo duro por petición (auditoría 2026-12): tras reposo o cambio de red un
+// socket medio abierto no da ni error ni datos, y sin plazo getUpdates colgaba
+// el bucle PARA SIEMPRE y un sendMessage bloqueaba la cola del chat igual.
+// Nombre ≠ 'AbortError' a propósito: el bucle de lectura sale con un abort y
+// en cambio un timeout es transitorio (pausa y reintenta).
+const REQUEST_TIMEOUT_MS = 30000
+// getUpdates es long-poll: el servidor calla `timeout` s por diseño.
+const POLL_TIMEOUT_GRACE_MS = 45000
+// Descargas: plazo base + proporcional al tamaño a este ritmo mínimo, para no
+// matar un audio grande en una red lenta.
+const DOWNLOAD_MIN_BYTES_PER_SEC = 64 * 1024
+// Reintento del arranque (getMe) sin red: 5 s → 60 s.
+const CONNECT_RETRY_MIN_MS = 5000
+const CONNECT_RETRY_MAX_MS = 60000
+// 429 al enviar: se espera lo que pide Telegram y se reintenta EL MISMO bloque,
+// con tope para no bloquear la cola del chat indefinidamente.
+const SEND_MAX_ATTEMPTS = 3
+const SEND_MAX_RETRY_AFTER_SEC = 60
+
+function createTimeoutError(what, ms) {
+  const err = new Error(`Telegram ${what}: sin respuesta en ${Math.round(ms / 100) / 10} s`)
+  err.name = 'TimeoutError'
+  err.code = 'ETIMEDOUT'
+  return err
+}
+
+// Arma el plazo sobre una petición en vuelo. `fail` rechaza la promesa ANTES
+// del destroy: así el llamante ve siempre el TimeoutError y no el ECONNRESET
+// genérico que el destroy pueda emitir después. `extend` reprograma el plazo
+// (las descargas lo amplían al conocer su tamaño).
+function armDeadline(req, ms, what, fail) {
+  let timer = null
+  const arm = (next) => {
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      const err = createTimeoutError(what, next)
+      fail(err)
+      req.destroy(err)
+    }, next)
+  }
+  arm(ms)
+  req.on('close', () => clearTimeout(timer))
+  return { extend: arm }
+}
+
+function transportFor(target) {
+  // http solo lo usan los tests contra un servidor local; la app siempre
+  // construye URLs https://api.telegram.org.
+  return target.protocol === 'http:' ? http : https
+}
+
+function abortablePause(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) { resolve(); return }
+    const done = () => {
+      clearTimeout(t)
+      if (signal) signal.removeEventListener('abort', done)
+      resolve()
+    }
+    const t = setTimeout(done, ms)
+    if (signal) signal.addEventListener('abort', done, { once: true })
+  })
 }
 
 const MAX_MESSAGE_LEN = 3800
@@ -188,26 +253,35 @@ class TelegramStream {
     let text = this.buffer.trim()
     if (!text) text = '(sin respuesta)'
     text = await this.bridge._extractAndSendFiles(this.chatId, text)
+    const blocks = splitByLimit(text, this.MAX_LEN)
+    if (!blocks.length) blocks.push(text)
+    // `next` = primer bloque AÚN NO entregado. Antes, un fallo a mitad (p. ej.
+    // 429 en el bloque 3) caía en un catch que reenviaba text.slice(0, MAX_LEN):
+    // el principio duplicado y el resto perdido (auditoría 2026-12).
+    let next = 0
     try {
-      if (!this.messageId) {
-        const blocks = splitByLimit(text, this.MAX_LEN)
-        for (const chunk of blocks) {
-          const sent = await this.bridge._sendMessage(this.chatId, chunk)
-          if (!this.messageId && sent?.message_id) this.messageId = sent.message_id
+      if (this.messageId) {
+        // Con mensaje ya en pantalla, el primer bloque se EDITA en él.
+        if (blocks[0] !== this.lastEditedText) {
+          try {
+            await this.bridge._withRetryAfter(() => this.bridge._editMessage(this.chatId, this.messageId, blocks[0]))
+          } catch (err) {
+            const desc = String(err?.description || err?.message || '')
+            // "not modified" = ya se ve tal cual: entregado, se sigue.
+            if (!/not modified/i.test(desc)) throw err
+          }
         }
-      } else if (text.length > this.MAX_LEN) {
-        const blocks = splitByLimit(text, this.MAX_LEN)
-        await this.bridge._editMessage(this.chatId, this.messageId, blocks[0])
-        for (let i = 1; i < blocks.length; i++) {
-          await this.bridge._sendMessage(this.chatId, blocks[i])
-        }
-      } else if (text !== this.lastEditedText) {
-        await this.bridge._editMessage(this.chatId, this.messageId, text)
+        next = 1
       }
-    } catch (err) {
-      const desc = String(err?.description || err?.message || '')
-      if (!/not modified/i.test(desc)) {
-        try { await this.bridge._sendMessage(this.chatId, text.slice(0, this.MAX_LEN)) } catch {}
+      for (; next < blocks.length; next++) {
+        const sent = await this.bridge._sendMessage(this.chatId, blocks[next])
+        if (!this.messageId && sent?.message_id) this.messageId = sent.message_id
+      }
+    } catch {
+      // Último intento con lo NO entregado, como mensajes nuevos y desde donde
+      // se cortó; al primer fallo se para (sin red no tiene sentido insistir).
+      for (let i = next; i < blocks.length; i++) {
+        try { await this.bridge._sendMessage(this.chatId, blocks[i]) } catch { break }
       }
     }
   }
@@ -276,10 +350,30 @@ class TelegramBridge {
     this.pendingPickers = new Map()
 
     this.config = null
+    // running = el bridge DEBE estar vivo (ciclo de vida); polling = el bucle
+    // de getUpdates existe de verdad. Hacia fuera solo se dice "running" con
+    // las dos: sin red al arrancar el doctor lo daba por bueno sin bucle.
     this.running = false
+    this.polling = false
     this.loopPromise = null
+    // Un AbortController por arranque: stop() corta petición en vuelo, pausas
+    // y reintentos de golpe.
     this.abortController = null
+    // Generación del bucle: un bucle (o reintento) cuya generación ya no es la
+    // vigente se retira aunque al despertar vea running=true otra vez.
+    this.loopGen = 0
+    this._pollErrored = false
     this.offset = 0
+
+    // Plazos y pausas: instancia para que los tests los bajen a milisegundos.
+    this.requestTimeoutMs = REQUEST_TIMEOUT_MS
+    this.pollTimeoutGraceMs = POLL_TIMEOUT_GRACE_MS
+    this.downloadMinBytesPerSec = DOWNLOAD_MIN_BYTES_PER_SEC
+    this.connectRetryMinMs = CONNECT_RETRY_MIN_MS
+    this.connectRetryMaxMs = CONNECT_RETRY_MAX_MS
+    this.pollErrorPauseMs = null // null = las pausas de siempre por tipo de error
+    this.stopWaitMs = 1000
+    this._sleep = sleep
 
     this.allowedUsers = new Set()
     this.activeStreams = new Map()
@@ -392,7 +486,8 @@ class TelegramBridge {
 
   getStatus() {
     return {
-      running: this.running,
+      running: this.running && this.polling,
+      connecting: this.running && !this.polling,
       botUsername: this.botUsername,
       lastError: this.lastError,
       lastInfo: this.lastInfo,
@@ -467,37 +562,115 @@ class TelegramBridge {
 
     try {
       await this.start()
-      return { ok: true, running: true, message: this.lastInfo }
+      // Sin red, start() NO falla: deja reintentos en marcha. La config está
+      // guardada y el bridge sigue en ello → ok, pero running dice la verdad.
+      return { ok: true, running: this.getStatus().running, message: this.lastInfo }
     } catch (err) {
       this._setError(err?.message || err)
       return { ok: false, running: false, error: this.lastError }
     }
   }
 
+  _isCurrentLoop(gen) {
+    return this.running && this.loopGen === gen
+  }
+
+  // Token inválido (401) o mal formado (404): error de CONFIG, reintentar no
+  // lo arregla. Todo lo demás (DNS, reset, timeout, 5xx, 429) es transitorio.
+  _isFatalConnectError(err) {
+    const code = Number(err?.httpStatus || err?.errorCode || err?.response?.error_code || 0)
+    return code === 401 || code === 404
+  }
+
   async start() {
     await this.stop()
     if (!this.config?.enabled) return
 
+    const gen = ++this.loopGen
+    const life = new AbortController()
+    this.abortController = life
     this.running = true
+    this.polling = false
     this.lastError = ''
     this.lastInfo = 'Conectando Telegram...'
     this.startedAt = Date.now()
     this._emitStatus()
 
-    await this._api('deleteWebhook')
-    const me = await this._api('getMe')
+    try {
+      await this._connect(gen, life.signal)
+    } catch (err) {
+      if (!this._isCurrentLoop(gen)) return
+      if (this._isFatalConnectError(err)) {
+        this.running = false
+        throw err
+      }
+      // Sin red al arrancar (Mac recién encendido, Wi-Fi tardía): main.js
+      // llama a start() UNA vez, así que el reintento vive aquí — antes el
+      // bridge quedaba muerto hasta reiniciar la app.
+      this.loopPromise = this._retryConnect(gen, life.signal, err)
+    }
+  }
+
+  // deleteWebhook + getMe y, si sigue siendo el arranque vigente, nace el bucle.
+  async _connect(gen, signal) {
+    await this._api('deleteWebhook', {}, signal)
+    const me = await this._api('getMe', {}, signal)
+    if (!this._isCurrentLoop(gen)) return
     this.botUsername = me?.username || ''
     // Menú nativo de Telegram (botón ≡ junto al campo de texto). Best effort:
     // si falla, el bot funciona igual con comandos escritos.
     try { await this._registerCommandMenu() } catch {}
-    this.lastInfo = this.botUsername ? `Telegram activo (@${this.botUsername})` : 'Telegram activo'
+    if (!this._isCurrentLoop(gen)) return
+    this.polling = true
+    this._pollErrored = false
+    this.lastError = ''
+    this.lastInfo = this._activeInfo()
     this._emitStatus()
 
-    this.loopPromise = this._pollLoop()
+    this.loopPromise = this._pollLoop(gen, signal)
+  }
+
+  _activeInfo() {
+    return this.botUsername ? `Telegram activo (@${this.botUsername})` : 'Telegram activo'
+  }
+
+  async _retryConnect(gen, signal, firstErr) {
+    let delay = this.connectRetryMinMs
+    let err = firstErr
+    while (this._isCurrentLoop(gen)) {
+      this.polling = false
+      this.lastError = `Sin conexión con Telegram: ${err?.message || err}`
+      this.lastInfo = `Reconectando Telegram (reintento en ${Math.round(delay / 1000)} s)...`
+      this._emitStatus()
+      await this._pause(delay, signal)
+      if (!this._isCurrentLoop(gen)) return
+      try {
+        await this._connect(gen, signal)
+        return
+      } catch (e) {
+        if (!this._isCurrentLoop(gen)) return
+        if (this._isFatalConnectError(e)) {
+          this.running = false
+          this._setError(e?.message || e)
+          return
+        }
+        err = e
+        delay = Math.min(delay * 2, this.connectRetryMaxMs)
+      }
+    }
+  }
+
+  // Espera que stop() corta en seco (aborta el signal del arranque).
+  _pause(ms, signal) {
+    return abortablePause(ms, signal)
   }
 
   async stop() {
     this.running = false
+    this.polling = false
+    // Retira el bucle/reintento vigente aunque esté dormido: al despertar verá
+    // otra generación y saldrá, aunque un start() posterior ponga running=true.
+    this.loopGen++
     if (this.abortController) {
       try { this.abortController.abort() } catch {}
       this.abortController = null
@@ -508,21 +681,28 @@ class TelegramBridge {
     this.activeStreams.clear()
     this.chatQueues.clear()
     if (this.loopPromise) {
-      try { await Promise.race([this.loopPromise, sleep(1000)]) } catch {}
+      try { await Promise.race([this.loopPromise, sleep(this.stopWaitMs)]) } catch {}
       this.loopPromise = null
     }
   }
 
-  async _pollLoop() {
-    while (this.running) {
+  async _pollLoop(gen, signal) {
+    while (this._isCurrentLoop(gen)) {
       try {
-        this.abortController = new AbortController()
         const updates = await this._api(
           'getUpdates',
           { offset: this.offset, timeout: 30, allowed_updates: ['message', 'callback_query'] },
-          this.abortController.signal
+          signal
         )
-        this.abortController = null
+        if (!this._isCurrentLoop(gen)) break
+        // Recuperado tras un error del propio bucle (red, timeout): sin esto el
+        // estado quedaba "con error" para siempre aunque todo funcionara.
+        if (this._pollErrored) {
+          this._pollErrored = false
+          this.lastError = ''
+          this.lastInfo = this._activeInfo()
+          this._emitStatus()
+        }
         let advanced = false
         for (const update of updates) {
           const next = (update.update_id || 0) + 1
@@ -534,34 +714,37 @@ class TelegramBridge {
         }
         if (advanced) this._saveOffset()
       } catch (err) {
-        if (!this.running) break
+        if (!this._isCurrentLoop(gen)) break
         if (err?.name === 'AbortError') break
+        this._pollErrored = true
 
         if (this._isConflictError(err)) {
           const description = this._getErrorDescription(err)
           const webhookConflict = /webhook/i.test(description)
           if (webhookConflict) {
             try {
-              await this._api('deleteWebhook', { drop_pending_updates: true })
+              await this._api('deleteWebhook', { drop_pending_updates: true }, signal)
             } catch {}
             this.lastError = `Telegram 409: ${description || 'conflicto con webhook'}`
             this.lastInfo = 'Reconectando Telegram (limpiando webhook)...'
             this._emitStatus()
-            await sleep(1400)
+            await this._pause(this.pollErrorPauseMs ?? 1400, signal)
             continue
           }
 
           this._setError(
             `Telegram 409: otro proceso usa este bot. Cierra otras instancias/bridges con este token.${description ? ` Detalle: ${description}` : ''}`
           )
-          await sleep(2500)
+          await this._pause(this.pollErrorPauseMs ?? 2500, signal)
           continue
         }
 
+        // Incluye el TimeoutError de _postJson: transitorio, pausa y reintenta.
         this._setError(err?.message || err)
-        await sleep(1800)
+        await this._pause(this.pollErrorPauseMs ?? 1800, signal)
       }
     }
+    if (this.loopGen === gen) this.polling = false
   }
 
   async _handleUpdate(update) {
@@ -655,11 +838,28 @@ class TelegramBridge {
       try { console.warn('[telegram] entrada saneada:', scan.findings.map((f) => f.type).join(', ')) } catch {}
     }
     prompt = scan.text
-    const prev = this.chatQueues.get(chatId) || Promise.resolve()
-    const next = prev.catch(() => {}).then(() => this._runQuery(chatId, prompt, opts))
-    this.chatQueues.set(chatId, next)
-    next.finally(() => {
-      if (this.chatQueues.get(chatId) === next) this.chatQueues.delete(chatId)
+    return this._chainForChat(chatId, () => this._runQuery(chatId, prompt, opts))
+  }
+
+  // Encola `fn` en LA MISMA cola por chat que los mensajes del bridge y
+  // devuelve lo que devuelva. Para turnos que entran por otra puerta (el
+  // «Continuar» del bot de avisos): fuera de la cola salían dos --resume de
+  // la misma sesión a la vez y la conversación se bifurcaba. Sin saneado ni
+  // lógica extra: eso es cosa de quien llama.
+  runInChatQueue(chatId, fn) {
+    return this._chainForChat(chatId, fn)
+  }
+
+  // Clave SIEMPRE en texto: Telegram da chat.id como número y main.js suele
+  // pasar String(chatId); con claves mixtas serían dos colas para un chat.
+  // Un fallo de un trabajo no rompe la cola (el siguiente arranca igual).
+  _chainForChat(chatId, fn) {
+    const key = String(chatId)
+    const prev = this.chatQueues.get(key) || Promise.resolve()
+    const next = prev.catch(() => {}).then(() => fn())
+    this.chatQueues.set(key, next)
+    next.catch(() => {}).finally(() => {
+      if (this.chatQueues.get(key) === next) this.chatQueues.delete(key)
     })
     return next
   }
@@ -820,6 +1020,8 @@ class TelegramBridge {
           catch (err) { reject(err) }
         })
       })
+      // Subida colgada = cola del chat colgada: plazo proporcional al cuerpo.
+      armDeadline(req, this._uploadTimeoutMs(body.length), method, reject)
       req.on('error', reject)
       req.end(body)
     })
@@ -1535,6 +1737,7 @@ class TelegramBridge {
           resolve(data.result)
         })
       })
+      armDeadline(req, this._uploadTimeoutMs(body.length), 'sendDocument', reject)
       req.on('error', reject)
       req.write(body)
       req.end()
@@ -1571,9 +1774,26 @@ class TelegramBridge {
       }
       // El teclado inline va solo en el último bloque, pegado a los botones.
       if (extra && i === blocks.length - 1) Object.assign(payload, extra)
-      last = await this._api('sendMessage', payload)
+      // Un 429 en el bloque i reintenta EL bloque i: los anteriores ya están
+      // entregados y no se repiten.
+      last = await this._withRetryAfter(() => this._api('sendMessage', payload))
     }
     return last
+  }
+
+  // Telegram responde 429 con parameters.retry_after cuando vamos rápido: se
+  // espera lo que pide y se reintenta la MISMA llamada. Con tope de intentos y
+  // de espera: un retry_after desmesurado no puede bloquear la cola del chat.
+  async _withRetryAfter(fn) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await fn()
+      } catch (err) {
+        const ra = Number(err?.parameters?.retry_after)
+        if (!(ra >= 0) || attempt >= SEND_MAX_ATTEMPTS || ra > SEND_MAX_RETRY_AFTER_SEC) throw err
+        await this._sleep((ra + 0.2) * 1000)
+      }
+    }
   }
 
   async _editMessage(chatId, messageId, text) {
@@ -1598,7 +1818,7 @@ class TelegramBridge {
     return desc.includes('conflict') || desc.includes("can't use getupdates")
   }
 
-  async _postJson(url, payload, signal) {
+  async _postJson(url, payload, signal, timeoutMs) {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
         reject(createAbortError())
@@ -1607,7 +1827,7 @@ class TelegramBridge {
 
       const target = new URL(url)
       const body = Buffer.from(JSON.stringify(payload || {}))
-      const req = https.request({
+      const req = transportFor(target).request({
         protocol: target.protocol,
         hostname: target.hostname,
         port: target.port || 443,
@@ -1656,6 +1876,8 @@ class TelegramBridge {
 
       const onAbort = () => req.destroy(createAbortError())
       if (signal) signal.addEventListener('abort', onAbort, { once: true })
+      // Etiqueta = método (último tramo de la ruta): jamás la URL, lleva el token.
+      armDeadline(req, timeoutMs || this.requestTimeoutMs, path.posix.basename(target.pathname), reject)
 
       req.on('error', reject)
       req.on('close', () => {
@@ -1675,7 +1897,7 @@ class TelegramBridge {
       }
 
       const target = new URL(url)
-      const req = https.request({
+      const req = transportFor(target).request({
         protocol: target.protocol,
         hostname: target.hostname,
         port: target.port || 443,
@@ -1688,6 +1910,10 @@ class TelegramBridge {
           res.resume()
           return
         }
+        // Con el tamaño ya conocido, el plazo pasa a ser proporcional: un
+        // audio grande por una red lenta no debe morir a los 30 s.
+        const len = Number(res.headers['content-length'])
+        if (len > 0) deadline.extend(this.requestTimeoutMs + Math.ceil((len / this.downloadMinBytesPerSec) * 1000))
         const chunks = []
         res.on('data', (chunk) => chunks.push(chunk))
         res.on('error', reject)
@@ -1696,6 +1922,7 @@ class TelegramBridge {
 
       const onAbort = () => req.destroy(createAbortError())
       if (signal) signal.addEventListener('abort', onAbort, { once: true })
+      const deadline = armDeadline(req, this.requestTimeoutMs, 'descarga', reject)
 
       req.on('error', reject)
       req.on('close', () => {
@@ -1705,11 +1932,20 @@ class TelegramBridge {
     })
   }
 
+  _uploadTimeoutMs(bytes) {
+    return this.requestTimeoutMs + Math.ceil((bytes / this.downloadMinBytesPerSec) * 1000)
+  }
+
   async _api(method, payload, signal) {
     const token = this.config?.botToken
     if (!token) throw new Error('Bot token no configurado.')
 
-    const data = await this._postJson(`https://api.telegram.org/bot${token}/${method}`, payload || {}, signal)
+    // getUpdates es long-poll: el servidor calla `timeout` s a propósito, así
+    // que su plazo es ese más un margen; el resto, el plazo general.
+    const timeoutMs = method === 'getUpdates'
+      ? (Number(payload?.timeout) || 0) * 1000 + this.pollTimeoutGraceMs
+      : this.requestTimeoutMs
+    const data = await this._postJson(`https://api.telegram.org/bot${token}/${method}`, payload || {}, signal, timeoutMs)
     if (!data.ok) {
       const err = new Error(`Telegram ${method}: ${data.description || 'error'}`)
       err.description = data.description
@@ -1721,4 +1957,4 @@ class TelegramBridge {
   }
 }
 
-module.exports = { TelegramBridge, buildMultipartBody }
+module.exports = { TelegramBridge, TelegramStream, buildMultipartBody }

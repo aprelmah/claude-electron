@@ -1730,7 +1730,7 @@ function renderEnterpriseLists() {
       const enabledPermCount = ENTERPRISE_PERMISSION_KEYS.filter((key) => role.permissions?.[key]).length
       item.innerHTML = `
         <div class="enterprise-item-title">${escapeHtml(role.name || role.id)}</div>
-        <div class="enterprise-item-meta">${role.id} · ${enabledPermCount} permisos · roots ${role.allowedRoots.length}</div>
+        <div class="enterprise-item-meta">${escapeHtml(role.id)} · ${enabledPermCount} permisos · roots ${Number(role.allowedRoots?.length) || 0}</div>
       `
       item.addEventListener('click', () => {
         enterpriseSelection = { type: 'role', id: role.id }
@@ -1751,7 +1751,7 @@ function renderEnterpriseLists() {
       const modeLabel = operator.enabled ? 'ON' : 'OFF'
       item.innerHTML = `
         <div class="enterprise-item-title">${escapeHtml(operator.name || operator.id)}</div>
-        <div class="enterprise-item-meta">${operator.id} · ${operator.username || '-'} · ${roleLabel} · ${profileLabel} · ${modeLabel}</div>
+        <div class="enterprise-item-meta">${escapeHtml(operator.id)} · ${escapeHtml(operator.username || '-')} · ${escapeHtml(roleLabel)} · ${escapeHtml(profileLabel)} · ${modeLabel}</div>
       `
       item.addEventListener('click', () => {
         enterpriseSelection = { type: 'operator', id: operator.id }
@@ -2698,7 +2698,7 @@ btnTheme.addEventListener('click', () => {
 btnMinimize.addEventListener('click', () => window.api.minimizeWindow())
 btnClose.addEventListener('click', () => window.api.closeWindow())
 document.getElementById('drag-area').addEventListener('dblclick', () => window.api.toggleMaximize())
-async function fullRestart(cwd) {
+async function fullRestart(cwd, { resume = false } = {}) {
   const requestedCwd = normalizeNonEmpty(cwd)
   if (fullRestartInFlight) {
     if (requestedCwd) queuedFullRestartCwd = requestedCwd
@@ -2716,7 +2716,7 @@ async function fullRestart(cwd) {
     fitAndSync()
     term.reset()
     term.clear()
-    await window.api.restartPty(targetCwd || undefined, term.cols, term.rows)
+    await window.api.restartPty(targetCwd || undefined, term.cols, term.rows, { resume })
     await refreshSessionStrip(true)
     await refreshHealth(true)
     fitAndSync()
@@ -3189,9 +3189,18 @@ function showShareInternetBar({ text, url, canCut, choice, qr } = {}) {
 // de texto como fallback. Cliente = enlace copiado (caduca a los 10 min).
 // mode: 'mirror' = espejo del terminal vivo (mismo hilo); 'session' = copia
 // aislada para un cliente (fork con --resume en su propio worktree).
+// Cada petición de compartir lleva su número: una renovación silenciosa del QR
+// que siga en vuelo cuando el usuario ya pidió otra cosa se descarta al volver.
+let shareInternetGeneration = 0
+
 async function shareSessionViaInternet(mode, { silent = false } = {}) {
   if (!window.api.lanTunnelStart) return
   const isMirror = mode === 'mirror'
+  const generation = ++shareInternetGeneration
+  // Pedir un enlace de cliente apaga la renovación del QR: antes seguía
+  // corriendo y, a los 75 s, cambiaba el enlace de cliente recién copiado por
+  // uno de ESPEJO (control de tu terminal real) sin avisar.
+  if (!isMirror) stopQrAutoRefresh()
   if (btnShareInternet) btnShareInternet.disabled = true
   try {
     // El refresco automático no anuncia nada: repinta el QR y punto. Sin esto,
@@ -3219,11 +3228,14 @@ async function shareSessionViaInternet(mode, { silent = false } = {}) {
     }
     lanMirrorSeen = false
     const invite = await window.api.wsServerCreateSessionInvite?.({ mode: isMirror ? 'mirror' : 'session' })
+    if (generation !== shareInternetGeneration) return
     if (!invite?.ok || !invite.clientUrl) {
       showShareInternetBar({ text: invite?.error || 'No se pudo generar la invitación.', canCut: true })
       return
     }
-    const copied = await window.api.copyText(invite.clientUrl)
+    // El token del espejo va de la PANTALLA a la cámara, jamás por el
+    // portapapeles (que se sincroniza y se pega donde no toca).
+    const copied = isMirror ? false : await window.api.copyText(invite.clientUrl)
     const expires = invite.expiresAt ? new Date(invite.expiresAt).toLocaleTimeString() : ''
     if (isMirror && invite.qrDataUrl) {
       showShareInternetBar({
@@ -3254,6 +3266,8 @@ async function shareSessionViaInternet(mode, { silent = false } = {}) {
 
 if (btnShareInternet) {
   btnShareInternet.addEventListener('click', () => {
+    stopQrAutoRefresh()
+    shareInternetGeneration += 1
     showShareInternetBar({ text: '¿Qué quieres compartir?', choice: true, canCut: lanServerSnapshot?.tunnel?.state === 'running' })
   })
 }
@@ -3278,11 +3292,15 @@ if (btnShareInternetCut) {
   btnShareInternetCut.addEventListener('click', async () => {
     btnShareInternetCut.disabled = true
     try {
-      const res = await window.api.lanTunnelStop?.()
+      // Cortar = túnel fuera Y ninguna invitación sigue valiendo (tampoco el
+      // renewal de 4 h del espejo, que seguía abriendo desde la red local).
+      stopQrAutoRefresh()
+      shareInternetGeneration += 1
+      const res = await window.api.lanAccessRevokeAll?.()
       renderLanStatus(res?.ok !== false ? res : lanServerSnapshot, res?.ok === false ? (res?.error || 'Error') : '')
       if (shareInternetBar) shareInternetBar.hidden = true
-      stopQrAutoRefresh()
-      showStatus('Acceso por internet cortado', 'ok', 4000)
+      const kicked = Number(res?.revoked?.sessions) || 0
+      showStatus(kicked ? `Acceso cortado — ${kicked} conexión(es) remota(s) fuera` : 'Acceso por internet cortado', res?.ok === false ? 'warn' : 'ok', 4000)
     } finally {
       btnShareInternetCut.disabled = false
     }
@@ -3391,8 +3409,12 @@ btnSaveSettings.addEventListener('click', async () => {
   // luego, así que el gate debe reflejarlo pase lo que pase con el restart.
   await updateVoiceCliAvailability(currentCli)
   try {
-    await fullRestart()
-    term.focus()
+    // Solo si cambió lo que corre en el terminal (main/config-save-pty.js):
+    // antes cualquier ajuste mataba el turno y abría conversación nueva.
+    if (result.ptyRestart?.restart) {
+      await fullRestart(undefined, { resume: !!result.ptyRestart.resume })
+      term.focus()
+    }
   } catch (err) {
     showStatus(errorMessage(err), 'error', 7000)
     await refreshSettings()
@@ -3461,10 +3483,17 @@ window.addEventListener('drop', (e) => {
 let mediaRecorder = null
 let audioChunks = []
 let recording = false
+// recording solo se marcaba tras responder getUserMedia: un doble clic (o
+// Cmd+Shift+M mantenido) lanzaba DOS grabaciones y la primera quedaba huérfana
+// con el micro de macOS encendido hasta recargar. Se marca ANTES del await.
+let micStarting = false
 
 async function startRecording() {
+  if (recording || micStarting) return
+  micStarting = true
+  let stream = null
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true })
     audioChunks = []
     mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' })
 
@@ -3495,7 +3524,10 @@ async function startRecording() {
     btnMic.classList.add('recording')
     showStatus('● Grabando… (clic para parar)', 'rec')
   } catch (err) {
+    if (stream && !recording) { try { stream.getTracks().forEach(t => t.stop()) } catch {} }
     showStatus(`Sin micro: ${err.message || err}`, 'error', 4000)
+  } finally {
+    micStarting = false
   }
 }
 
@@ -3515,6 +3547,7 @@ btnMic.addEventListener('click', () => {
 window.addEventListener('keydown', (e) => {
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === 'm') {
     e.preventDefault()
+    if (e.repeat) return // tecla mantenida: un solo arranque/parada
     recording ? stopRecording() : startRecording()
   }
 })
@@ -4987,7 +5020,13 @@ async function openSessions() {
       } else {
         if (!confirm(`¿Borrar esta sesión?\n\n${s.preview}`)) return
       }
-      await window.api.deleteSession(cwd, s.id)
+      // La fila solo se quita si de verdad se borró: antes desaparecía igual
+      // y volvía a salir en la siguiente apertura.
+      const res = await window.api.deleteSession(cwd, s.id, s.path || null)
+      if (!res?.ok) {
+        showStatus(`No se pudo borrar: ${res?.error || 'error desconocido'}`, 'error', 6000)
+        return
+      }
       sessionLinksCache.delete(s.id)
       row.remove()
       if (!sessionsList.querySelector('.session-row')) sessionsEmpty.classList.remove('hidden')
@@ -5432,6 +5471,8 @@ cliSelector.addEventListener('change', async (e) => {
   if (window.api.onTaskRunFinished) {
     window.api.onTaskRunFinished(({ status, durationMs } = {}) => {
       const dur = typeof durationMs === 'number' ? (durationMs / 1000).toFixed(1) : '?'
+      // missed = el Mac dormía a la hora y era de otro día (no se recupera).
+      if (status === 'missed') { showTaskToast('Tarea perdida (el Mac dormía a la hora)', 'err'); return }
       const kind = status === 'ok' ? 'ok' : (status === 'cancelled' ? 'info' : 'err')
       const label = status === 'ok' ? 'OK' : (status === 'cancelled' ? 'Cancelada' : 'ERR')
       showTaskToast('Tarea ' + label + ' · ' + dur + 's', kind)

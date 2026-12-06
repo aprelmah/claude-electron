@@ -7,6 +7,7 @@
 // El binding nunca cambia como efecto colateral de un aviso.
 const fs = require('fs')
 const path = require('path')
+const http = require('http')
 const https = require('https')
 const { sanitizeChannelText } = require('./untrusted-input')
 
@@ -20,8 +21,22 @@ const HOT_WINDOW_MS = 30 * 60 * 1000
 const POLL_TIMEOUT_SEC = 25
 const ERROR_BACKOFF_MS = 3000
 const IDLE_SLEEP_MS = 25
+// Plazo duro por petición (auditoría 2026-12): un socket medio abierto tras
+// reposo o cambio de red colgaba getUpdates — y con él el bot — para siempre.
+// getUpdates es long-poll: su plazo es el timeout del long-poll + margen.
+const REQUEST_TIMEOUT_MS = 30000
+const POLL_TIMEOUT_GRACE_MS = 45000
 
-function defaultPostJson(url, payload, signal) {
+function createTimeoutError(what, ms) {
+  const err = new Error(`Telegram ${what}: sin respuesta en ${Math.round(ms / 100) / 10} s`)
+  // ≠ 'AbortError' a propósito: el bucle sale con un abort; un timeout es
+  // transitorio (pausa y reintenta).
+  err.name = 'TimeoutError'
+  err.code = 'ETIMEDOUT'
+  return err
+}
+
+function defaultPostJson(url, payload, signal, timeoutMs = REQUEST_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       const err = new Error('Aborted')
@@ -31,7 +46,9 @@ function defaultPostJson(url, payload, signal) {
     }
     const target = new URL(url)
     const body = Buffer.from(JSON.stringify(payload || {}))
-    const req = https.request({
+    // http solo para tests contra servidor local; la app usa api.telegram.org.
+    const transport = target.protocol === 'http:' ? http : https
+    const req = transport.request({
       protocol: target.protocol,
       hostname: target.hostname,
       port: target.port || 443,
@@ -57,8 +74,17 @@ function defaultPostJson(url, payload, signal) {
       req.destroy(err)
     }
     if (signal) signal.addEventListener('abort', onAbort, { once: true })
+    // Se rechaza ANTES del destroy: el llamante ve el TimeoutError, no el
+    // ECONNRESET que el destroy pueda emitir. Etiqueta = método, nunca la URL.
+    const what = path.posix.basename(target.pathname)
+    const timer = setTimeout(() => {
+      const err = createTimeoutError(what, timeoutMs)
+      reject(err)
+      req.destroy(err)
+    }, timeoutMs)
     req.on('error', reject)
     req.on('close', () => {
+      clearTimeout(timer)
       if (signal) signal.removeEventListener('abort', onAbort)
     })
     req.write(body)
@@ -81,6 +107,8 @@ function createTelegramNotifyBot({
   const lastCourtesyByChat = new Map() // chatId -> ts
   const hotByChat = new Map() // chatId -> { info, until } tras «Continuar»
   const replyChainByChat = new Map() // chatId -> Promise (serializa turnos)
+  // Un AbortController por turno (en curso o en cola): stop() los aborta.
+  const activeTurns = new Set()
   let offset = 0
   let running = false
   let seq = 0
@@ -100,7 +128,7 @@ function createTelegramNotifyBot({
   }
 
   async function api(method, payload) {
-    const data = await postJson(`https://api.telegram.org/bot${token}/${method}`, payload || {}, abortCurrent?.signal)
+    const data = await postJson(`https://api.telegram.org/bot${token}/${method}`, payload || {}, abortCurrent?.signal, REQUEST_TIMEOUT_MS)
     if (data && data.ok === false) {
       const err = new Error(`Telegram ${method}: ${data.description || 'error'}`)
       err.errorCode = data.error_code
@@ -202,25 +230,10 @@ function createTelegramNotifyBot({
     const hot = hotByChat.get(key)
     if (hot && hot.until > nowFn() && text && typeof onUserReply === 'function') {
       hot.until = nowFn() + HOT_WINDOW_MS // deslizante: hablar la renueva
-      const prev = replyChainByChat.get(key) || Promise.resolve()
-      const turn = prev.then(async () => {
-        const typing = setInterval(() => {
-          api('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {})
-        }, 4000)
-        api('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {})
-        try {
-          const res = await onUserReply({ chatId, text, session: { ...hot.info } })
-          const out = (res && typeof res.text === 'string' && res.text.trim()) ? res.text : '(sin respuesta)'
-          await api('sendMessage', { chat_id: chatId, text: out.slice(0, 4000) })
-        } catch (err) {
-          try { await api('sendMessage', { chat_id: chatId, text: `⚠️ ${err?.message || err}` }) } catch {}
-        } finally {
-          clearInterval(typing)
-        }
-      })
-      replyChainByChat.set(key, turn.catch(() => {}))
-      await turn
-      return
+      // El turno corre APARTE del bucle de lectura (auditoría 2026-12): antes
+      // se esperaba dentro y durante los minutos de claude el bot no leía ni
+      // el botón «Continuar» de otro aviso. Devuelve { turn } sin esperarlo.
+      return { turn: enqueueTurn(key, chatId, text, { ...hot.info }) }
     }
 
     const now = nowFn()
@@ -235,13 +248,53 @@ function createTelegramNotifyBot({
     } catch {}
   }
 
-  async function handleUpdate(update) {
-    if (!update) return
+  // Serializado por chat (dos turnos de la misma sesión a la vez la
+  // bifurcarían) y abortable: onUserReply recibe el signal del turno.
+  function enqueueTurn(key, chatId, text, session) {
+    const ctrl = new AbortController()
+    activeTurns.add(ctrl)
+    const prev = replyChainByChat.get(key) || Promise.resolve()
+    const turn = prev.then(async () => {
+      if (ctrl.signal.aborted) return // parado mientras esperaba en la cola
+      const typing = setInterval(() => {
+        api('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {})
+      }, 4000)
+      api('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {})
+      try {
+        const res = await onUserReply({ chatId, text, session, signal: ctrl.signal })
+        if (ctrl.signal.aborted) return
+        const out = (res && typeof res.text === 'string' && res.text.trim()) ? res.text : '(sin respuesta)'
+        await api('sendMessage', { chat_id: chatId, text: out.slice(0, 4000) })
+      } catch (err) {
+        // Abortado por stop(): nada que contar (y el bot ya está parando).
+        if (ctrl.signal.aborted) return
+        try { await api('sendMessage', { chat_id: chatId, text: `⚠️ ${err?.message || err}` }) } catch {}
+      } finally {
+        clearInterval(typing)
+      }
+    }).finally(() => { activeTurns.delete(ctrl) })
+    const settled = turn.catch(() => {})
+    replyChainByChat.set(key, settled)
+    settled.then(() => { if (replyChainByChat.get(key) === settled) replyChainByChat.delete(key) })
+    return settled
+  }
+
+  // Despacha un update. Un turno conversacional NO se espera aquí: vuelve en
+  // { turn } para que el bucle siga leyendo mientras corre.
+  async function dispatchUpdate(update) {
+    if (!update) return null
     if (update.callback_query) {
       await handleCallback(update.callback_query)
-      return
+      return null
     }
-    if (update.message) await handleMessage(update.message)
+    if (update.message) return (await handleMessage(update.message)) || null
+    return null
+  }
+
+  // API pública/tests: espera al update ENTERO, turno incluido.
+  async function handleUpdate(update) {
+    const res = await dispatchUpdate(update)
+    if (res?.turn) await res.turn
   }
 
   async function loop() {
@@ -250,12 +303,12 @@ function createTelegramNotifyBot({
       try {
         const payload = { timeout: POLL_TIMEOUT_SEC }
         if (offset > 0) payload.offset = offset
-        const data = await postJson(`https://api.telegram.org/bot${token}/getUpdates`, payload, abortCurrent.signal)
+        const data = await postJson(`https://api.telegram.org/bot${token}/getUpdates`, payload, abortCurrent.signal, POLL_TIMEOUT_SEC * 1000 + POLL_TIMEOUT_GRACE_MS)
         if (data && data.ok === false) throw new Error(data.description || 'getUpdates error')
         const updates = Array.isArray(data?.result) ? data.result : []
         for (const u of updates) {
           if (Number.isInteger(u?.update_id)) offset = u.update_id + 1
-          try { await handleUpdate(u) } catch (err) {
+          try { await dispatchUpdate(u) } catch (err) {
             console.warn('[telegram-notify] update falló:', err?.message || err)
           }
         }
@@ -290,6 +343,10 @@ function createTelegramNotifyBot({
   async function stop() {
     running = false
     try { abortCurrent?.abort() } catch {}
+    for (const ctrl of activeTurns) {
+      try { ctrl.abort() } catch {}
+    }
+    activeTurns.clear()
     if (loopPromise) { try { await loopPromise } catch {} }
     loopPromise = null
   }
@@ -303,4 +360,4 @@ function createTelegramNotifyBot({
   }
 }
 
-module.exports = { createTelegramNotifyBot }
+module.exports = { createTelegramNotifyBot, defaultPostJson }

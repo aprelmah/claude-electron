@@ -229,17 +229,29 @@
     }
   }
 
+  // Cada carga de la lista lleva número. Si se pulsa Codex mientras carga la de
+  // Claude (o cambia la carpeta), las dos vaciaban la lista al empezar y cada
+  // una añadía sus filas: lista mezclada, y una fila de Claude se resumía con
+  // state.cli = codex. Solo pinta la última petición; las viejas se descartan.
+  let sessionsReqSeq = 0
+
   async function refreshSessions() {
+    const reqId = ++sessionsReqSeq
     if (!state.cwd) return
+    // La fila resume con el CLI de la lista que la pintó, no con el que haya
+    // en state cuando se haga clic.
+    const cwd = state.cwd
+    const cli = state.cli
     sessionsListEl.innerHTML = ''
     sessionsEmptyEl.classList.add('hidden')
     sessionsLoadingEl.classList.remove('hidden')
 
     let rows = []
     try {
-      rows = await window.api.listSessions(state.cwd, state.cli)
+      rows = await window.api.listSessions(cwd, cli)
     } catch {}
 
+    if (reqId !== sessionsReqSeq) return
     sessionsLoadingEl.classList.add('hidden')
 
     if (!Array.isArray(rows) || !rows.length) {
@@ -267,9 +279,9 @@
         : when
       li.appendChild(preview)
       li.appendChild(meta)
-      li.addEventListener('click', () => resumeSession(row.id))
+      li.addEventListener('click', () => resumeSession(row.id, cli))
       li.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); resumeSession(row.id) }
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); resumeSession(row.id, cli) }
       })
       sessionsListEl.appendChild(li)
     }
@@ -319,20 +331,36 @@
     } catch {}
   }
 
+  // Un spawn a la vez: el clic simple en una fila ya lanza el spawn y main tarda
+  // en resolver (prepara el worktree); un doble clic o dos "Nueva sesión"
+  // lanzaban dos PTYs. Se libera al terminar o fallar, para poder reintentar.
+  let spawning = false
+
+  function setSpawningUi(busy) {
+    overlay.setAttribute('aria-busy', String(busy))
+    btnNewSession.disabled = busy
+  }
+
   async function spawn(opts = {}) {
+    if (spawning) return
     if (!state.cwd) return
     const cb = typeof state.onSpawn === 'function' ? state.onSpawn : null
     if (!cb) return
+    spawning = true
+    setSpawningUi(true)
     try {
-      await cb({ cwd: state.cwd, cli: state.cli, sessionId: opts.sessionId || null })
+      await cb({ cwd: state.cwd, cli: opts.cli || state.cli, sessionId: opts.sessionId || null })
       hideOverlay()
     } catch (err) {
       console.error('[picker] spawn failed:', err)
+    } finally {
+      spawning = false
+      setSpawningUi(false)
     }
   }
 
-  function resumeSession(sessionId) {
-    spawn({ sessionId })
+  function resumeSession(sessionId, cli) {
+    spawn({ sessionId, cli })
   }
 
   function newSession() {

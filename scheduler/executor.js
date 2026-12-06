@@ -6,7 +6,21 @@ const path = require('path')
 const { preflightTask, formatPreflightFailure } = require('../main/execution-policy')
 const { loadSkillsForPrompt } = require('../main/skills-registry')
 
-function resolveModelEffort(task, appConfig) {
+// Último escalón del suelo de modelo si no hay nada más (ni tarea, ni config,
+// ni getDefaultModel inyectado).
+const FALLBACK_CLAUDE_MODEL = 'sonnet'
+
+function safeDefaultModel(getDefaultModel) {
+  if (typeof getDefaultModel !== 'function') return ''
+  try {
+    const m = getDefaultModel()
+    return typeof m === 'string' ? m.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+function resolveModelEffort(task, appConfig, getDefaultModel) {
   const tg = (appConfig && appConfig.telegram) || {}
   if (task.cli === 'codex') {
     return {
@@ -14,8 +28,10 @@ function resolveModelEffort(task, appConfig) {
       effort: task.effort || tg.codexEffort || ''
     }
   }
+  // Suelo de --model: con «Default» el spawn salía SIN --model y volvía el gate
+  // de contexto 1M (regla del runbook: todo spawn claude pasa --model).
   return {
-    model: task.model || tg.claudeModel || '',
+    model: task.model || tg.claudeModel || safeDefaultModel(getDefaultModel) || FALLBACK_CLAUDE_MODEL,
     effort: task.effort || tg.claudeEffort || ''
   }
 }
@@ -63,16 +79,29 @@ function buildPromptWithMcpWait(originalPrompt) {
   return preamble + (originalPrompt || '')
 }
 
-function createExecutor({ runClaudeHeadless, runCodexHeadless, appConfig, userDataDir }) {
+function createExecutor({ runClaudeHeadless, runCodexHeadless, appConfig, getConfig, getDefaultModel, userDataDir }) {
   if (typeof runClaudeHeadless !== 'function' || typeof runCodexHeadless !== 'function') {
     throw new Error('executor: runners requeridos')
+  }
+
+  // main.js REASIGNA appConfig al guardar la configuración: el objeto recibido
+  // al arrancar se queda congelado. getConfig() se lee en cada ejecución; el
+  // objeto queda como compatibilidad y como red si getConfig falla.
+  const readConfig = () => {
+    if (typeof getConfig === 'function') {
+      try {
+        const cfg = getConfig()
+        if (cfg && typeof cfg === 'object') return cfg
+      } catch {}
+    }
+    return appConfig || {}
   }
 
   return async function executeTask(task, { signal, onProgress } = {}) {
     if (!task) throw new Error('executor: task requerido')
     const preflight = preflightTask(task)
     if (!preflight.ok) throw new Error(formatPreflightFailure(preflight))
-    const { model, effort } = resolveModelEffort(task, appConfig)
+    const { model, effort } = resolveModelEffort(task, readConfig(), getDefaultModel)
     const cwd = task.cwd || os.homedir()
     const skills = loadSkillsForPrompt({ userDataDir, cwd }, preflight.skills)
 
@@ -130,4 +159,4 @@ function createExecutor({ runClaudeHeadless, runCodexHeadless, appConfig, userDa
 }
 
 module.exports = { createExecutor }
-module.exports._internal = { readLocalMcpServersSync, buildPromptWithMcpWait }
+module.exports._internal = { readLocalMcpServersSync, buildPromptWithMcpWait, resolveModelEffort }

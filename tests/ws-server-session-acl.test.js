@@ -9,6 +9,7 @@ const { WebSocket } = require('ws')
 
 const REPO_ROOT = path.resolve(__dirname, '..')
 const { createLanWsServer } = require(path.join(REPO_ROOT, 'main', 'ws-server.js'))
+const PORTS = require('./helpers/test-ports').forFile(__filename)
 
 function mkTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`))
@@ -98,7 +99,7 @@ test('ws-server tolera handshake/contexto parcial sin ruido unsupported', async 
   const clientHtmlPath = path.join(base, 'client.html')
   fs.writeFileSync(clientHtmlPath, '<!doctype html><title>test</title>', 'utf8')
 
-  const port = 14000 + Math.floor(Math.random() * 1000)
+  const port = PORTS.next()
   const server = createLanWsServer({
     clientHtmlPath,
     getSessionConfig: ({ requestedContext }) => ({
@@ -178,7 +179,7 @@ test('ws-server aplica ACL por sesión en fs:list/read/write/upload/watch', {
   const clientHtmlPath = path.join(base, 'client.html')
   fs.writeFileSync(clientHtmlPath, '<!doctype html><title>test</title>', 'utf8')
 
-  const port = 12000 + Math.floor(Math.random() * 2000)
+  const port = PORTS.next()
   const server = createLanWsServer({
     clientHtmlPath,
     getSessionConfig: ({ requestedContext }) => ({
