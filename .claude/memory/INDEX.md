@@ -6,7 +6,7 @@ Una línea por ficha: qué es y cuándo leerla. Toda ficha nueva se registra aqu
 
 - `STATE.md` — estado vivo verificado (rama, tests, deploy, próximo paso). SIEMPRE lo primero.
 - `project_power_agent.md` — qué es POWER-AGENT, historia y rebranding. Contexto general del proyecto.
-- `project_backup_nas_v2.md` — diseño del backup al NAS QNAP (snapshots rsync + link-dest). Leer antes de tocar `copiada-naa.sh`.
+- `project_backup_nas_v2.md` — diseño del backup al NAS QNAP. **Vigente: § V3 (SSH + llave restringida + filtro en el NAS, 05-12-2026)**; lo de arriba es V2/SMB, historia. Leer antes de tocar `copiada-naa.sh` o la automatización en POWER-AGENT.
 - `feedback_claude_electron_deploy.md` — cómo quiere Luismi los deploys y las pruebas en este proyecto.
 - `audit_code_review_2026_08_03.md` — revisión multi-agente del pipeline KB de WhatsApp: 15 defectos, todos cerrados.
 
@@ -56,6 +56,7 @@ Una línea por ficha: qué es y cuándo leerla. Toda ficha nueva se registra aqu
 
 ## Bugs resueltos (leer si reaparece el síntoma)
 
+- `bugs/bug_backup_nas_smb_sin_hardlinks_y_rc_falso_2026_12_05.md` — el backup al NAS hacía copias completas (SMB no permite hardlinks) y daba por buenos los fallos de rsync (trap ERR pisaba PIPESTATUS). Leer antes de tocar `copiada-naa.sh` o cualquier rsync+link-dest (05-12-2026).
 - `bugs/bug_runbook_verificaciones_falsas_2026_08_20.md` — dos comandos del protocolo de deploy que llevaban meses mintiendo (`[ -e ]` sobre un symlink colgante, `grep electron` que no ve la empaquetada). Leer antes de fiarse de cualquier comando de verificación copiado de un documento.
 
 - `bugs/bug_lan_allowlist_urls_publicas_2026_08_13.md` — `SAFE_LAN` descartaba en silencio las URLs públicas del túnel: los campos se vaciaban al guardar. Leer antes de añadir cualquier campo de config que envíe el renderer, y si un botón "parece copiar mal" (el portapapeles conserva lo anterior cuando la acción falla). Trae el gotcha de verificar WebSockets con `curl --http1.1` (13-08-2026).

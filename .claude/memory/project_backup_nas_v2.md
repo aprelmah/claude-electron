@@ -65,3 +65,24 @@ Madrugada **2026-05-17 a las 03:00**. Esa será la primera vez que use `--link-d
 ## Descripción canónica para regenerar (si hace falta)
 
 Guardada en el chat con Claude del 2026-05-16 (sesión `e188c52a-1ee0-452b-8f86-bfb20867ab9d`). Esencia: snapshots tipo Time Machine + `--link-dest` + retención 60 + Telegram via POWER-AGENT config + bash 3.2 + rsync 2.6.9 + python3 (no jq) + watchdog + timeouts.
+
+---
+
+## V3 — SSH (2026-12-05) · VIGENTE. Todo lo anterior queda como historia
+
+**Lo de arriba (V2, SMB) está superado.** Motivo y pruebas: `bugs/bug_backup_nas_smb_sin_hardlinks_y_rc_falso_2026_12_05.md`.
+
+- **Mismo LaunchAgent y script**: `com.luismi.poweragent.copiada-naa`, `~/Library/PowerAgent/automations/copiada-naa.sh` (03:00). Origen `~/Desktop/LUISMI`. NAS `NAS703500.local` (IP DHCP .43 en dic-2026).
+- **Transporte**: rsync por SSH con llave dedicada `~/.ssh/nas_backup` (ed25519, sin passphrase por ser desatendido). El receptor rsync corre en el NAS → `--link-dest` crea hardlinks reales. Destino `/share/Public/IALUISMI/copia-nas/snapshots/`.
+- **Atomicidad**: `prepare <fecha>` → rsync a `snapshots/.incomplete/` → `finalize <fecha>` (renombra) solo si rc 0/24. Carpeta con fecha = copia completa. Si falla, `.incomplete` se retoma en la próxima.
+- **link-dest**: las 3 últimas fechas. Flags `-rlptD` (sin owner/group), `--delete --ignore-errors --stats --timeout=300`.
+- **Llave restringida en el NAS** (`/mnt/HDA_ROOT/.config/ssh/authorized_keys`, partición persistente, copia `.bak-20261205`): `from="192.168.1.*",command="/mnt/HDA_ROOT/.config/ssh/backup-gate.sh",restrict`. El filtro (fuente en `~/Library/PowerAgent/automations/nas/backup-gate.sh`) solo permite `rsync --server` receptor con rutas bajo `snapshots/` y los verbos `whoami|list|prepare|finalize|purge <fecha>|stats`. Rechaza `--sender`, `..` y metacaracteres.
+- **Tocar el NAS**: con la llave no hay shell. Para cambiar el filtro: Luismi en Terminal.app → `ssh -o PubkeyAuthentication=no admin@NAS703500.local 'cat > /mnt/HDA_ROOT/.config/ssh/backup-gate.sh' < ~/Library/PowerAgent/automations/nas/backup-gate.sh`.
+- **Purga y métricas** corren dentro del NAS (`purge`, `stats` = `df`); se quitó el `du` (lento incluso local).
+- **Duración**: ~45 s sin cambios (antes ~1 h 35 min).
+- **Requiere**: Mac despierto a las 2:58 (Ajustes → Batería; `sudo pmset repeat` falló por contraseña, pendiente de Luismi) y SSH activado en el QNAP (Panel de control → Telnet/SSH).
+- **Espacio**: las 27 copias SMB previas son completas (~72 GB) y caducan solas a los 60 días; el snapshot 2026-12-05 tampoco quedó enlazado (permisos distintos a la base SMB). Desde ahí, cada día solo ocupa lo que cambie. Disco del NAS al 95 % (146 GB libres) a 2026-12-05.
+
+### ⚠️ Riesgo abierto: POWER-AGENT puede devolver el script viejo
+
+`~/Library/Application Support/CLAUDE-NOVAK/automations.json` (id `7daee71c-…`, slug `copiada-naa`) guarda en `generatedScript` el script **V2 de SMB**. Si la app reinstala/regenera la automatización, pisa el V3. **NO regenerar desde la descripción canónica de arriba** (es V2). Pendiente: sincronizar `generatedScript` con el V3 con la app cerrada, o retirar la automatización de la app y dejar solo el LaunchAgent.
