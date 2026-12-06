@@ -98,7 +98,11 @@ describe('scripts/verify.sh conserva los invariantes medidos', () => {
     assert.ok(SRC.includes('POWER-AGENT.app/Contents/MacOS/POWER-AGENT'), 'falta la detección por ruta del bundle')
   })
 
-  test('el deploy se compara contra el último commit de código, no contra HEAD', () => {
-    assert.ok(SRC.includes("git log -1 --format='%ct' -- $SPECS"), 'el asar debe datarse contra $SPECS')
+  // El reloj daba KO con el asar byte-idéntico a HEAD (desplegar antes de
+  // commitear): un KO falso que se aprende a ignorar. Manda el contenido.
+  test('el deploy se mide por CONTENIDO de todo lo empaquetado, no por reloj', () => {
+    assert.ok(SRC.includes("git(['ls-tree', '-r', '-z', 'HEAD'])"), 'el asar debe compararse contra los blobs de HEAD')
+    assert.ok(SRC.includes("git(['ls-files', '-z', '--', ...specs])"), 'la lista de ficheros debe salir de $SPECS (build.files)')
+    assert.ok(!SRC.includes("git log -1 --format='%ct'"), 'el reloj del último commit ya no decide el deploy')
   })
 })
