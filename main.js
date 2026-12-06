@@ -1270,7 +1270,6 @@ const {
   claudeProjectSessionsDir,
   listClaudeSessionFilesWithMtime,
   snapshotClaudeSessions,
-  findUpdatedOrNewClaudeSessionId,
   snapshotClaudeSessionMeta,
   findRelayTranscript,
   resolveResumeCwd,
@@ -2105,7 +2104,7 @@ function startPty(session, cols, rows, cwd, args = []) {
   }
 
   // Snapshot ANTES del spawn solo si es claude — para capturar el sessionId que cree.
-  const sessionFilesBefore = session.activeCli === 'claude'
+  let sessionFilesBefore = session.activeCli === 'claude'
     ? snapshotClaudeSessions(session.gitWorkspace?.workCwd || session.cwd)
     : null
   // Un `--resume` FORKEA (regla dura, CLAUDE.md § Relay de Telegram): claude
@@ -2180,7 +2179,23 @@ function startPty(session, cols, rows, cwd, args = []) {
       const s = sessions.get(myWcId)
       if (!s || !s.pty || s.pty !== proc) return
       if (s.claudeSessionId) return
-      const sid = findUpdatedOrNewClaudeSessionId(s.gitWorkspace?.workCwd || s.cwd, sessionFilesBefore)
+      const watchCwd = s.gitWorkspace?.workCwd || s.cwd
+      // Solo un fichero NUEVO respecto a la foto pre-spawn, sin dueño, y único.
+      // El detector anterior aceptaba cualquier .jsonl que hubiera CRECIDO: con
+      // otra ventana (o un PTY oculto de Telegram) escribiendo en el mismo
+      // proyecto, esta ventana se quedaba con la conversación de la otra.
+      // Con un sub-chat vivo no se adopta nada: su --fork-session es justo un
+      // fichero nuevo en este proyecto; se refresca la foto para no adoptarlo
+      // después (mismo criterio que el vigía de forks de abajo).
+      let sid = null
+      if (subchatManager.hasAny()) {
+        try { sessionFilesBefore = snapshotClaudeSessions(watchCwd) } catch {}
+      } else {
+        sid = pickForkedSessionId({
+          groups: [{ rows: listClaudeSessionFilesWithMtime(watchCwd), before: sessionFilesBefore }],
+          excludeIds: knownClaudeSessionIds()
+        })
+      }
       if (sid) {
         s.claudeSessionId = sid
         if (s.gitWorkspace) sessionGitMap.recordActive({

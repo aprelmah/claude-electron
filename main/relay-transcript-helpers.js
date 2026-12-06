@@ -39,17 +39,6 @@ function createRelayTranscriptHelpers({
     return snap
   }
 
-  function findUpdatedOrNewClaudeSessionId(cwd, snapshotBefore) {
-    if (!snapshotBefore) return null
-    const rows = listClaudeSessionFilesWithMtime(cwd)
-    for (const row of rows) {
-      const prevMtime = snapshotBefore.get(row.file)
-      if (prevMtime == null) return row.sessionId
-      if (row.mtimeMs > prevMtime) return row.sessionId
-    }
-    return null
-  }
-
   function snapshotClaudeSessionMeta(cwd) {
     const dir = claudeProjectSessionsDir(cwd)
     const snap = new Map()
@@ -477,7 +466,6 @@ function createRelayTranscriptHelpers({
     claudeProjectSessionsDir,
     listClaudeSessionFilesWithMtime,
     snapshotClaudeSessions,
-    findUpdatedOrNewClaudeSessionId,
     snapshotClaudeSessionMeta,
     findRelayTranscript,
     findResumableCwdInTranscript,
