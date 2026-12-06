@@ -3914,6 +3914,16 @@ app.whenReady().then(async () => {
     })
     tasksScheduler.persistence = persistence
     await tasksScheduler.init()
+    // Los timers de Node no cuentan el tiempo dormido: tras un reposo, node-cron
+    // ni siquiera se entera a la hora. Al despertar el scheduler recorre lo
+    // perdido con el reloj real (hoy → se recupera; días anteriores → perdida
+    // y aviso; regla de Luismi). powerMonitor solo existe tras app ready.
+    {
+      const { powerMonitor } = require('electron')
+      const onWake = () => { try { tasksScheduler?.onSystemResume() } catch {} }
+      powerMonitor.on('resume', onWake)
+      powerMonitor.on('unlock-screen', onWake)
+    }
     sessionLinks = createSessionLinks({
       userDataDir: app.getPath('userData'),
       getTelegramSessionsByChat: null,

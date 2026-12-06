@@ -5450,6 +5450,8 @@ cliSelector.addEventListener('change', async (e) => {
   if (window.api.onTaskRunFinished) {
     window.api.onTaskRunFinished(({ status, durationMs } = {}) => {
       const dur = typeof durationMs === 'number' ? (durationMs / 1000).toFixed(1) : '?'
+      // missed = el Mac dormía a la hora y era de otro día (no se recupera).
+      if (status === 'missed') { showTaskToast('Tarea perdida (el Mac dormía a la hora)', 'err'); return }
       const kind = status === 'ok' ? 'ok' : (status === 'cancelled' ? 'info' : 'err')
       const label = status === 'ok' ? 'OK' : (status === 'cancelled' ? 'Cancelada' : 'ERR')
       showTaskToast('Tarea ' + label + ' · ' + dur + 's', kind)

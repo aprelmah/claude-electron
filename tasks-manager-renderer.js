@@ -875,10 +875,11 @@ function renderTaskDetailView(task) {
   ));
   if (task.lastStatus) {
     const lastPillClass = task.lastStatus === 'ok' ? 'ok'
-      : task.lastStatus === 'error' ? 'warn' : 'muted';
+      : (task.lastStatus === 'error' || task.lastStatus === 'missed') ? 'warn' : 'muted';
+    const lastLabel = task.lastStatus === 'missed' ? 'perdida (Mac dormido)' : task.lastStatus;
     header.appendChild(el('div', { style: 'font-size:11px;color:var(--fg-muted);' },
       'Último run: ',
-      el('span', { class: 'task-view-pill ' + lastPillClass }, task.lastStatus),
+      el('span', { class: 'task-view-pill ' + lastPillClass }, lastLabel),
       '  ·  ' + fmtRelative(task.lastRunAt) +
       (task.lastDurationMs ? '  ·  ' + fmtDuration(task.lastDurationMs) : '')
     ));
