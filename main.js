@@ -884,6 +884,21 @@ function getLanServerStatus() {
 const LAN_MIRROR_BUFFER_MAX = 262144
 const lanMirrorTargets = new Map()
 
+// UN mirrorId por ventana mientras viva. Antes cada QR (uno cada 75 s con la
+// banda abierta) creaba uno nuevo y ninguno se borraba: crecía sin techo en una
+// app que pasa meses abierta. El mirrorId no es una llave —la llave es la
+// invitación—, así que reutilizarlo no abre nada; se olvida al cerrar la ventana.
+function mirrorIdForWindow(wcId) {
+  for (const [id, target] of lanMirrorTargets) if (target === wcId) return id
+  const id = require('crypto').randomBytes(18).toString('base64url')
+  lanMirrorTargets.set(id, wcId)
+  return id
+}
+
+function forgetMirrorIdsForWindow(wcId) {
+  for (const [id, target] of lanMirrorTargets) if (target === wcId) lanMirrorTargets.delete(id)
+}
+
 // Peticiones de snapshot serializado al renderer (id → resolve). El buffer
 // real con scrollback vive en el xterm del Mac, no aquí: el ring de bytes
 // crudos del PTY reproducía repintados sin generar historial en el móvil.
@@ -1025,8 +1040,7 @@ function createLanSessionInvite(event, payload = {}) {
     return { ok: false, error: 'Activa primero el servidor LAN.' }
   }
   if (mode === 'mirror') {
-    const mirrorId = require('crypto').randomBytes(18).toString('base64url')
-    lanMirrorTargets.set(mirrorId, session.wcId)
+    const mirrorId = mirrorIdForWindow(session.wcId)
     try {
       // QR espejo: 1 uso / 90 s — el token no viaja por ningún canal (pantalla
       // → cámara) y quemado al conectar. La reconexión del móvil vive del
@@ -1043,7 +1057,6 @@ function createLanSessionInvite(event, payload = {}) {
       const { buildQrSvgDataUrl } = require('./main/qr-svg')
       return { ...created, mirror: true, qrDataUrl: buildQrSvgDataUrl(created.clientUrl) }
     } catch (err) {
-      lanMirrorTargets.delete(mirrorId)
       return { ok: false, error: err?.message || String(err) }
     }
   }
@@ -2379,6 +2392,7 @@ function destroySession(wcId) {
   killPty(s)
   finalizeWorkspaceForSession(s)
   unbindRelaySessionsByWcId(wcId)
+  forgetMirrorIdsForWindow(wcId)
   sessions.delete(wcId)
   if (primaryWcId === wcId) {
     // freeze snapshot
