@@ -26,7 +26,9 @@ const BANDS = Object.freeze({
   'ws-server-session-invite': [15000, 15499],
   'ws-server-mirror': [15500, 15999],
   'ws-server-auth-token': [16000, 16499],
-  'ws-server-vendor-assets': [16500, 16999]
+  'ws-server-vendor-assets': [16500, 16999],
+  'ws-server-mirror-hardening': [17000, 17499],
+  'ws-server-resource-limits': [17500, 17999]
 })
 
 function bandKey(file) {

@@ -75,6 +75,29 @@ function registerWsServerIpc({
       return { ok: false, error: err?.message || String(err), ...getLanServerStatus() }
     }
   })
+
+  // "Cortar acceso" de verdad. Parar el túnel solo cerraba la puerta de
+  // internet: las invitaciones (y el renewal de 4 h del espejo) seguían
+  // valiendo desde la red local y las sesiones invitadas seguían dentro.
+  // lan-tunnel:stop se queda como estaba porque el interruptor de ⚙️ solo
+  // quiere el túnel.
+  ipcMain.handle('lan-access:revoke-all', async () => {
+    let revoked = { invites: 0, sessions: 0 }
+    let error = ''
+    try {
+      const lanWsServer = getLanWsServer()
+      if (lanWsServer && lanWsServer.isRunning()) revoked = lanWsServer.revokeAllInvites()
+    } catch (err) {
+      error = err?.message || String(err)
+    }
+    try {
+      getLanTunnel().stop()
+    } catch (err) {
+      error = error || err?.message || String(err)
+    }
+    if (error) return { ok: false, error, revoked, ...getLanServerStatus() }
+    return { ok: true, revoked, ...getLanServerStatus() }
+  })
 }
 
 module.exports = { registerWsServerIpc }

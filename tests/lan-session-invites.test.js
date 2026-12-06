@@ -108,3 +108,23 @@ test('no crea invitaciones con ruta, CLI o ID inválidos', () => {
   assert.throws(() => invites.create({ cwd: '/tmp', sessionId: 'bad id', cli: 'claude' }))
   assert.throws(() => invites.create({ cwd: '/tmp', sessionId: 'ok', cli: 'other' }))
 })
+
+// Sin esto, las invitaciones caducadas que nadie volvía a consultar se
+// quedaban en memoria para siempre (cada QR del espejo deja una cada 75 s).
+test('create() purga las invitaciones caducadas aunque nadie las vuelva a consultar', () => {
+  let clock = 1000
+  let seed = 0
+  const invites = createLanSessionInvites({
+    now: () => clock,
+    randomBytes: () => Buffer.alloc(32, ++seed)
+  })
+  invites.create({ cwd: '/tmp/a', sessionId: 's-1', cli: 'claude', ttlMs: 60_000 })
+  invites.create({ mode: 'mirror', mirrorId: 'mirror-id-valido-123', ttlMs: MIRROR_QR_TTL_MS, maxUses: 1 })
+  const alive = invites.create({ cwd: '/tmp/c', sessionId: 's-3', cli: 'claude', ttlMs: MAX_TTL_MS })
+  assert.equal(invites.size(), 3)
+
+  clock += MIRROR_QR_TTL_MS + 1
+  invites.create({ cwd: '/tmp/b', sessionId: 's-2', cli: 'claude', ttlMs: 60_000 })
+  assert.equal(invites.size(), 2)
+  assert.equal(invites.has(alive.token), true)
+})
