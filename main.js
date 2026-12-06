@@ -3311,27 +3311,37 @@ function applyTelegramNotifyBot() {
     // Turno escrito en el chat de avisos tras «Continuar»: mismo enrutado que
     // un mensaje del bot principal (binding → PTY oculto > headless --resume),
     // pero la respuesta vuelve por el bot de avisos.
-    onUserReply: async ({ chatId, text, session }) => {
+    onUserReply: async ({ chatId, text, session, signal }) => {
       if (!telegramBridge || typeof telegramBridge.onRunQuery !== 'function') {
         return { ok: false, text: 'El bridge principal no está disponible.' }
       }
       feedRepeatedPromptDetector(text, 'avisos')
       const cli = (session?.cli === 'codex') ? 'codex' : 'claude'
-      const sid = (typeof telegramBridge.getSessionId === 'function' && telegramBridge.getSessionId(String(chatId), cli)) || session?.sessionId || null
-      let acc = ''
-      const result = await telegramBridge.onRunQuery({
-        cli,
-        prompt: text,
-        userPrompt: text,
-        chatId: String(chatId),
-        sessionId: sid,
-        chatCwd: session?.cwd || undefined,
-        onText: (t) => { acc += t }
-      })
-      if (result?.sessionId && typeof telegramBridge.adoptSession === 'function') {
-        try { telegramBridge.adoptSession(String(chatId), cli, result.sessionId) } catch {}
+      // En la MISMA cola por chat que el bot principal: sin ella, un turno aquí
+      // y otro allí lanzaban dos --resume de la misma sesión a la vez y la
+      // conversación se bifurcaba. El sid se lee DENTRO del turno encolado: el
+      // turno anterior puede haber forkeado la sesión mientras esperábamos.
+      const run = async () => {
+        const sid = (typeof telegramBridge.getSessionId === 'function' && telegramBridge.getSessionId(String(chatId), cli)) || session?.sessionId || null
+        let acc = ''
+        const result = await telegramBridge.onRunQuery({
+          cli,
+          prompt: text,
+          userPrompt: text,
+          chatId: String(chatId),
+          sessionId: sid,
+          chatCwd: session?.cwd || undefined,
+          signal,
+          onText: (t) => { acc += t }
+        })
+        if (result?.sessionId && typeof telegramBridge.adoptSession === 'function') {
+          try { telegramBridge.adoptSession(String(chatId), cli, result.sessionId) } catch {}
+        }
+        return { ok: true, text: acc || result?.text || '' }
       }
-      return { ok: true, text: acc || result?.text || '' }
+      return typeof telegramBridge.runInChatQueue === 'function'
+        ? telegramBridge.runInChatQueue(chatId, run)
+        : run()
     }
   })
   telegramNotifyBot.start()
