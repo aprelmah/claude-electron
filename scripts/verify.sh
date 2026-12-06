@@ -184,7 +184,7 @@ elif [ ! -d node_modules ]; then
   warn "tests" "sin node_modules (¿worktree de sesión?) — no se corre la suite"
 else
   TEST_LOG="$(mktemp -t verify-tests)"
-  node --test --test-reporter=spec tests/*.test.js >"$TEST_LOG" 2>&1
+  bash scripts/run-tests.sh --test-reporter=spec >"$TEST_LOG" 2>&1
   TEST_RC=$?
   # El resumen no-TTY sale como "ℹ pass 1635". Las líneas de cada test acaban en
   # "(1.35ms)", así que solo el resumen termina en dígitos: de ahí el tail -1.

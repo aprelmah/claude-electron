@@ -14,7 +14,7 @@ RESET="$(printf '\033[0m')"
 
 echo "${YELLOW}[pre-commit]${RESET} POWER-AGENT checks starting..."
 
-# Resolve node binary. Prefer 20.x via nvm if available.
+# Resolve node binary (syntax check only; the suite runs on Electron's Node).
 NODE_BIN="${NODE_BIN:-}"
 if [ -z "$NODE_BIN" ]; then
   if command -v node >/dev/null 2>&1; then
@@ -66,11 +66,9 @@ TEST_TIMEOUT="${PRE_COMMIT_TEST_TIMEOUT:-300}"
 if ! ls tests/*.test.js >/dev/null 2>&1; then
   echo "${YELLOW}[pre-commit]${RESET} no tests found, skipping test step"
 else
-  echo "${YELLOW}[pre-commit]${RESET} running node --test (timeout: ${TEST_TIMEOUT}s)"
-  TEST_CMD=("$NODE_BIN" --test --test-reporter=spec)
-  for f in tests/*.test.js; do
-    TEST_CMD+=("$f")
-  done
+  # Mismo runtime que la app (el Node de Electron): ver scripts/run-tests.sh.
+  echo "${YELLOW}[pre-commit]${RESET} running scripts/run-tests.sh (timeout: ${TEST_TIMEOUT}s)"
+  TEST_CMD=(bash scripts/run-tests.sh --test-reporter=spec)
 
   # Use `gtimeout` if available (brew coreutils), otherwise `timeout`, otherwise run raw.
   if command -v gtimeout >/dev/null 2>&1; then

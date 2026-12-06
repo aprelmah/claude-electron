@@ -27,7 +27,7 @@
     "reset:state": "bash ./scripts/reset-macos-state.sh",
     "deploy": "bash ./scripts/deploy.sh",
     "wa:send": "bash ./scripts/whatsapp-send-safe.sh",
-    "test": "node --test tests/*.test.js"
+    "test": "bash scripts/run-tests.sh"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",
