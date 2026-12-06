@@ -25,6 +25,7 @@ App Electron de escritorio (Mac Intel, macOS 12) con terminal `node-pty` para lo
 - Lectura de transcripts SIEMPRE parcial (offset + stat), jamás entera. El offset tiene dos trampas medidas que cierran el turno con la respuesta ANTERIOR: antes de tocarlo, leer la ficha.
 - El `--resume` (interactivo o spawn) FORKEA el sessionId: el `.jsonl` viejo no crece jamás, y todo fork nuevo registra el suyo o alguien lo adoptará.
 - Un sessionId ADIVINADO no se persiste jamás en la sesión (bug `6956fd5`): "latest por mtime" vale para PINTAR, nunca para asignar.
+- El relay busca con `findRelayTranscript({ exact: true })`: sin id (o sin su fichero) el turno se descubre por el TEXTO del prompt; el vigía de `startPty` decide con `pickForkedSessionId` (solo ficheros nuevos, null si ambiguo). Renombrar AÑADE una línea `custom-title` (formato del `/rename` de Claude Code): **jamás reescribir un transcript** — bajo una sesión viva perdía turnos y movía los offsets (`tech/tech_repaso_2026_12.md`).
 - El transcript NO vive donde corre el proceso: localizar por sessionId, jamás derivar del cwd.
 - La compactación "últimos 20 turnos" está RETIRADA (huérfanaba la conversación real) — NO reintroducirla; el headless resume SIEMPRE la sesión real.
 - Chat con `binding.bound` cuyo relay PTY falla → error claro; PROHIBIDO fallback headless.
@@ -38,6 +39,7 @@ App Electron de escritorio (Mac Intel, macOS 12) con terminal `node-pty` para lo
 - El espejo escribe RAW al PTY del host solo las TECLAS de control; el TEXTO del móvil llega por `mirror:send` y sí se sanea (`bugs/bug_espejo_teclado_movil_duplicado_2026_08_21.md`).
 - Su facade DESENGANCHA en `kill()`, jamás mata el PTY del host; la puerta es la invitación temporal: QR de 1 uso/90 s y renewal no encadenable con techo de 4 h que NO es deslizante.
 - **El scroll del espejo lo decide `term.buffer.active.type`**: normal → scrollback local; **alternativa (claude) → rueda SGR al host** — en alt-screen el scrollback NO existe y deslizarlo es un no-op (`bugs/bug_espejo_scroll_pantalla_alternativa_2026_08_23.md`). El tamaño del PTY lo gobierna `main/mirror-size-governor.js` (rejilla del móvil estilo tmux, gracia 8 s).
+- Invitado de cliente: `fs:*` solo su carpeta y su claude con `--restricted`; el espejo no tiene fs. **El `!cmd` del TUI NO queda en sandbox** (medido): invitar solo a gente de confianza hasta cerrar el Seatbelt (`decisions/sandbox_cliente_invitado_pendiente_2026_12_06.md`).
 - Tras editar `lan-mirror.html`, **subir `PAGE_VERSION`**: el renewal reconecta pestañas viejas SIN recargar la página. El HUD del móvil (3 toques en la barra) da el diagnóstico.
 
 ### Git por sesión y spawns — `tech/runbook_git_por_sesion.md`
@@ -45,6 +47,7 @@ App Electron de escritorio (Mac Intel, macOS 12) con terminal `node-pty` para lo
 - Conflicto en el finalize → la rama `poweragent/session-<key>` queda viva y se avisa; revisar y mergear a mano.
 - `.gitignore`: patrones sin barra final para lo que pueda aparecer como symlink; jamás symlinkar `node_modules` dentro de un worktree.
 - Todo spawn claude nuevo pasa `--model` o reaparece el gate 1M (`bug_claude_1m_credits`).
+- Delegaciones con rama propia `poweragent/delegation-*`: el arranque NO las integra jamás (antes las mergeaba y pusheaba sin revisión). Un worktree por ventana aunque lleguen dos prepare (`main/session-workspace-gate.js`).
 
 ### Modo voz — `tech/runbook_modo_voz.md`
 - Motor Apple Speech en SERVIDOR; no "optimizar" a on-device (medido: RTF>1 en este i7). Sin `setVoiceProcessingEnabled` (4 canales rompen SFSpeech + ducking global).
@@ -75,6 +78,12 @@ App Electron de escritorio (Mac Intel, macOS 12) con terminal `node-pty` para lo
 - **El conocimiento es OPCIONAL por carpeta** (`main/kb-prefs.js` → `userData/kb-prefs.json`, **default OFF desde 2026-08-16**: se enciende carpeta a carpeta): con la casilla CONOCIMIENTO apagada (picker o popover AGENTE) no hay pestañas Casos/Fichas. Nada puede asumir que existen; qué se ve lo decide `kb-tabs-state.js`, fuera del renderer, porque la suite corre sin Electron. La barra PERSONALIDAD+CONOCIMIENTO del picker solo se ve en el paso de PROYECTO (vale para el proyecto entero; dentro se cambia en AGENTE) — detalle en `tech/runbook_kb_conocimiento.md` § 2026-08-16.
 - Una pref de proyecto se ESCRIBE solo con el cwd de la barra (`cwdValue.title`): `resolveProjectCwd()` cae a `ptyCwd()` y sin sesión guarda contra el HOME. **Adivinar vale para pintar, nunca para persistir** (`bugs/bug_pref_proyecto_cwd_home_2026_08_15.md`, que trae también el `<label for>` con el input dentro = doble toggle).
 
+### Tareas, canales y headless (repaso 2026-12) — `tech/tech_repaso_2026_12.md`
+- **Los timers de Node no cuentan el tiempo dormido**: el scheduler barre lo perdido al despertar (`onSystemResume`, cableado a `powerMonitor`). Regla de Luismi: lo de HOY se recupera una vez; lo de días anteriores queda `missed` y se avisa. Reintento 2/5/10 min SOLO ante errores de red.
+- Todo spawn headless pone el prompt al final tras `--`: un «-» inicial lo tomaba por opción. Las tareas leen la config VIVA (`getConfig`), nunca el objeto del arranque.
+- Toda petición a Telegram lleva plazo; el bridge reintenta conectar sin red y corre un bucle por generación. Un turno de otro bot sobre un chat va por `runInChatQueue` o bifurca la sesión.
+- Guardar Configuración solo reinicia el terminal si cambia el CLI, su binario o su modelo, y entonces RETOMA la sesión (`main/config-save-pty.js`).
+
 ### Rendimiento y limpieza 2026-08-15 — `tech/tech_auditoria_limpieza_2026_08_15.md`
 - El grafo corre en worker_thread (`computeProjectGraphAsync`, con fallback síncrono): JAMÁS llamar `computeProjectGraph` directo desde el hilo main. El poll de fs-watch solo arranca sin watcher nativo (`main/fs-watch-poll.js`). Todo `innerHTML` con datos pasa por `escapeHtml` (global en `renderer.js`; el viewer tiene copia local). `shellQuote` y `stripAnsi` viven en UN sitio cada uno.
 
@@ -84,6 +93,7 @@ App Electron de escritorio (Mac Intel, macOS 12) con terminal `node-pty` para lo
 - Solo se permite enviar cuando el número llega en formato internacional (`+...` o `00...`) o el usuario confirma explícitamente el código de país. PROHIBIDO asumir `+34` (o cualquier otro) por defecto. Ante duda de formato/destino: bloquear envío y pedir confirmación.
 - Sin orden explícita de Luismi en ese momento, no se envía NADA por WhatsApp: ni pruebas, ni confirmaciones, ni contenido inofensivo. Nunca llamar al bridge (`127.0.0.1:3031`) sin el header `X-Auth-Token` (`whatsapp/whatsapp-auth.js`).
 - **Desde 2026-08-20 la regla madre ya no depende de que el agente la lea: hay un guard debajo** (`~/.claude/hooks/whatsapp-send-guard.mjs`, PreToolUse). Tres puertas: el sello de intención solo lo estampa un prompt de Luismi (`whatsapp-intent-stamp.mjs`, UserPromptSubmit) y ninguna herramienta puede escribirlo; la orden caduca a los 15 min; el destino tiene que ser internacional explícito. Falla CERRADO. Desarrollar el bridge, correr los tests o mirar `/status` no se toca — solo el envío real. Si te bloquea, es que Luismi no lo ha pedido: pídeselo, no lo rodees.
+- Destinos: solo `+…`, `00…` o un JID completo (`whatsapp/wa-destination.js`; el bridge y `wa-send.cjs` llevan COPIA entre marcadores con test de equivalencia: si tocas una, las tres). `autoReply` solo con `true` explícito; el fallback re-comprueba `canAutoReplyNow`. Cambios del bridge → `scripts/deploy-wa-bridge.sh`, cuyo `kickstart` lo ARRANCA: no usarlo sin mirar el estado de encendido.
 - **El bridge lo arranca launchd, no la app**, así que un reboot lo dejaba conectado solo. Por eso STOP es PERSISTENTE y START rehabilita: el estado de encendido vive en el override store de launchd, **no en la config**. Y `autoReply` decide si RESPONDE, que es cosa distinta de estar vivo. Plist, comandos medidos y por qué no se parsea la salida de launchd: `tech/runbook_whatsapp_bridge_ciclo_vida.md`.
 
 ## Protocolo de despliegue y prueba — `tech/runbook_deploy_verificacion.md`
@@ -112,4 +122,4 @@ Los comandos completos (arranque en dev, limpieza del lock, verificación por pr
 - Detalle por subsistema: `.claude/memory/tech/runbook_relay_telegram.md` (relay, forks, badge de modelo, auto-update CLI), `runbook_git_por_sesion.md`, `runbook_modo_voz.md`, `runbook_codex_sesiones.md`, `runbook_telegram_bridge.md` (comandos del bot, notas de voz, bot de avisos, configuración), `runbook_hermes_robos.md` (pairing, saneado, doctor, panel 📈), `runbook_incidentes_2026_05.md` (crash de arranque de mayo y fixes).
 - Índice completo de fichas: `.claude/memory/INDEX.md`. Historia de sesiones: memoria auto (`MEMORY.md`). Arqueología: `docs/archive/handoffs/INDICE.md`. Instalación cliente: `INSTALACION_CLIENTE.md`.
 
-_Última revisión: 2026-08-21 (poda: relay comprimido y LAN/túnel/espejo con sección propia). Si algo de aquí contradice a STATE.md, manda STATE.md._
+_Última revisión: 2026-12-06 (reglas del repaso general de diciembre, PR #7). Si algo de aquí contradice a STATE.md, manda STATE.md._
