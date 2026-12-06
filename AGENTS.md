@@ -58,14 +58,14 @@ App Electron de escritorio (Mac Intel, macOS 12) con terminal `node-pty` para lo
 - Índices con datos derivados validan `INDEX_VERSION` al cargar. Codex no admite dos escritores en la misma conversación (`already has an active writer`).
 
 ### Tests y calidad — `tech/runbook_hermes_robos.md` (§ profesionalización)
-- Puertos de tests JAMÁS en el rango efímero del SO (49152–65535); banda propia por fichero en 12000–19900.
+- Puertos de tests JAMÁS en el rango efímero del SO (49152–65535); banda propia por fichero en 12000–19900, pedida a `tests/helpers/test-ports.js`. Lo hace cumplir `tests/test-ports.test.js` (cinco ficheros se pisaban y la CI fallaba al azar).
 - Regex de saneado: clases Unicode con escapes `\uXXXX` (nunca invisibles literales); nada de `.test()` sobre regex `/g`.
 - Batching IPC solo en `main/pty-data-batcher.js`. Índices con `flush()` en before-quit. `atomicWriteJsonSync` 0o600 para secretos. Allowlists `SAFE_CLI`/`SAFE_TELEGRAM`/`SAFE_LAN` en save-app-config. LAN con Bearer. `looksRemotePath` antes de statSync.
 - `package.json` `build.files` es WHITELIST — todo `.js`/`.html` nuevo en raíz se añade a mano.
 - Las allowlists `SAFE_*` de `save-app-config` viven en `main/app-config-allowlists.js` y **descartan en silencio**: campo de config nuevo que envíe el renderer → añadirlo ahí, o desaparece al guardar sin error (`bugs/bug_lan_allowlist_urls_publicas_2026_08_13.md`). `authToken` y `enterprise.*` siguen fuera a propósito.
-- La suite corre **sin Electron**: lo que decide dentro de un `ipcMain.handle` no lo cubre nadie. Decisión con consecuencias en un handler → extraerla a función pura y testearla (`tech/tech_logica_en_ipc_handle_sin_cobertura.md`). Extraer una lista a su módulo NO arregla el mecanismo que la hacía fallar.
+- La suite corre con el Node de Electron pero **sin sus APIs** (no hay `ipcMain` ni ventanas): lo que decide dentro de un `ipcMain.handle` no lo cubre nadie. Decisión con consecuencias en un handler → extraerla a función pura y testearla (`tech/tech_logica_en_ipc_handle_sin_cobertura.md`). Extraer una lista a su módulo NO arregla el mecanismo que la hacía fallar.
 - Los `<script>` sueltos del renderer comparten ámbito global: un `const` duplicado —o un `const { x } = ...` contra la `function x` de otro fichero— mata la página entera. Lo caza `tests/renderer-global-scope-collisions.test.js`; el historial, en `bugs/bug_scripts_renderer_ambito_global.md`. **Y `npm run verify` da OK con la página muerta: mide que el proceso vive, no que el JS se ejecutara — arrancar ≠ funcionar.**
-- Tras Write/Edit, verificar en el filesystem antes de afirmar que está guardado. Los deploys se verifican por CONTENIDO/timestamp del asar, no por haber lanzado el script. El extract del asar SIEMPRE desde el scratchpad: extrae al cwd (2026-08-09 borró `main.js` en la raíz; recuperado de git).
+- Tras Write/Edit, verificar en el filesystem antes de afirmar que está guardado. Los deploys se verifican por CONTENIDO del asar (`npm run verify` compara todos los ficheros empaquetados contra HEAD), no por reloj ni por haber lanzado el script. El extract del asar SIEMPRE desde el scratchpad: extrae al cwd (2026-08-09 borró `main.js` en la raíz; recuperado de git).
 
 ### Conocimiento por proyecto, panel 📚 — `tech/runbook_kb_conocimiento.md`
 - Estado = imports `@` del CLAUDE.md del proyecto (backticks = ficha desactivada); no hay almacén propio. El cwd del panel sale del PROYECTO del picker, jamás de `ptyCwd()` (sin sesión da el home; en worktree, la copia).
@@ -101,11 +101,11 @@ Los comandos completos (arranque en dev, limpieza del lock, verificación por pr
 ## Comandos estándar
 
 - Dev: `npm run start` · Build: `npm run dist` (DMG+ZIP) / `npm run build:zip` · Diagnóstico: `npm run doctor` · Estado roto al arrancar: `npm run reset:state`
-- Tests: `npm test` (= `node --test tests/*.test.js`). Requiere Node `20.18.0` (`nvm use 20.18.0`; el Mac tiene 24 de sistema). Deben salir 0 fail.
+- Tests: `npm test` (= `scripts/run-tests.sh`): la suite corre con el **Node que lleva Electron** (`ELECTRON_RUN_AS_NODE`), el runtime real de la app — hook, `verify --full` y CI usan el mismo script. Deben salir 0 fail.
 - Pre-commit hook: `scripts/install-git-hooks.sh` (node --check de staged + suite completa; bypass puntual `--no-verify`). OJO: jamás `git commit | tail &&` — el pipe se come el exit del hook.
-- CI: `.github/workflows/test.yml` (push/PR a main, macos-latest, Node 20.18.0).
+- CI: `.github/workflows/test.yml` (push/PR a main, macos-latest, Node de Electron). Estuvo roja de agosto a diciembre de 2026 testeando con Node 20 una app que corre en Node 24 y nadie lo vio: **CI roja = parar y mirar**.
 - Rollback de emergencia: `git reset --hard pre-ola2-2026-05-22` (vuelve a 1.2.0/Electron 20).
-- Electron **43.2.0** (Chromium 150) — la última que soporta macOS 12 Monterey; la 44 exige Ventura. Trampas de APIs: `ELECTRON-43-UPGRADE-NOTES.md`. Firma/notarización: `SIGNING-NOTARIZE-SETUP.md`. WhatsApp auth: `HARDENING-WA-AUTH.md`. Checklist manual del modo voz: `CHECKLIST-VOZ-MANUAL.md`.
+- Electron **43.9.1** (Chromium 150, Node 24.23) — la última que soporta macOS 12 Monterey; la 44 exige Ventura. Trampas de APIs: `ELECTRON-43-UPGRADE-NOTES.md`. Firma/notarización: `SIGNING-NOTARIZE-SETUP.md`. WhatsApp auth: `HARDENING-WA-AUTH.md`. Checklist manual del modo voz: `CHECKLIST-VOZ-MANUAL.md`.
 
 ## Dónde está el resto
 
